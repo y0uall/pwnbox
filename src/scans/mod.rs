@@ -44,6 +44,41 @@ pub(crate) fn strip_ansi(s: &str) -> String {
     RE_ANSI.replace_all(s, "").into_owned()
 }
 
+pub(crate) async fn nxc_binary(scan_cfg: &crate::config::ScanConfig) -> Option<String> {
+    let configured = scan_cfg.tool("crackmapexec");
+    if crate::runner::command_exists(&configured).await {
+        Some(configured)
+    } else if crate::runner::command_exists("netexec").await {
+        Some("netexec".to_string())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn nxc_auth_args(creds: &crate::config::Creds) -> Vec<String> {
+    let mut args = vec!["-u".to_string(), creds.user.clone()];
+    match &creds.secret {
+        crate::config::Secret::Password(password) => {
+            args.extend(["-p".to_string(), password.clone()]);
+        }
+        crate::config::Secret::NtHash(hash) => {
+            args.extend(["-H".to_string(), hash.clone()]);
+        }
+    }
+    if let Some(domain) = &creds.domain {
+        args.extend(["-d".to_string(), domain.clone()]);
+    }
+    args
+}
+
+pub(crate) fn nxc_report_lines(output: &str, protocol: &str) -> Vec<String> {
+    output
+        .lines()
+        .map(strip_ansi)
+        .filter(|line| line.starts_with(protocol))
+        .collect()
+}
+
 pub mod connectivity;
 pub mod dns;
 pub mod ftp;

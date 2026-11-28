@@ -171,13 +171,12 @@ mod tests {
     use super::*;
 
     /// REVIEW.md finding 7: the detected port must be used. A fake server on
-    /// 6380 answers both probe paths — the RESP bulk reply below is valid for
+    /// an ephemeral port answers both probe paths — the RESP bulk reply is valid for
     /// a real redis-cli and contains "redis_version" for the raw TCP fallback.
     #[tokio::test]
     async fn check_uses_the_detected_port() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:6380")
-            .await
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -191,7 +190,7 @@ mod tests {
         });
 
         let report = Report::new();
-        check("127.0.0.1", 6380, &report).await.unwrap();
+        check("127.0.0.1", port, &report).await.unwrap();
         server.await.unwrap();
 
         assert!(

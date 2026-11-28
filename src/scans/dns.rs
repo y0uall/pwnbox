@@ -1,25 +1,37 @@
-use std::sync::LazyLock;
-
 use anyhow::Result;
 use colored::Colorize;
-use regex::Regex;
 
 use crate::config::ScanConfig;
 use crate::hosts;
 use crate::report::Report;
 use crate::runner;
 
-// Any plausible hostname inside dig/AXFR output. The result is later filtered
-// through `hosts::is_valid_hostname` so arbitrary tokens don't reach /etc/hosts.
-// The match must contain at least one letter so plain IP addresses are ignored.
-static RE_HOST: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)[a-zA-Z0-9._-]*[a-z][a-zA-Z0-9._-]*\.[a-zA-Z0-9._-]+\.?").unwrap()
-});
+/// Owner names from `dig axfr ... +noall +answer` output. A record line is
+/// `<owner> <ttl> IN <type> <rdata...>`; only the owner column is a name of
+/// the zone. Rdata is ignored on purpose: the SOA rname is a mailbox, and
+/// NS/MX targets may live outside the zone.
+fn axfr_owner_names(output: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for line in output.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // Comments and error text never carry "IN" in the third column.
+        if fields.len() < 4 || fields[2] != "IN" {
+            continue;
+        }
+        let owner = fields[0].trim_end_matches('.').to_lowercase();
+        // A wildcard record still proves that its parent name exists.
+        let owner = owner.strip_prefix("*.").unwrap_or(&owner).to_string();
+        if hosts::is_valid_hostname(&owner) && !names.contains(&owner) {
+            names.push(owner);
+        }
+    }
+    names
+}
 
-/// Try zone transfer + reverse DNS, return any hostnames we find.
+/// Try zone transfers for `zones` + reverse DNS, return any hostnames found.
 pub async fn recon(
     ip: &str,
-    hostname: &str,
+    zones: &[String],
     scan_cfg: &ScanConfig,
     report: &Report,
 ) -> Result<Vec<String>> {
@@ -31,38 +43,38 @@ pub async fn recon(
         return Ok(discovered);
     }
 
-    // try AXFR against both the FQDN and the base domain
-    let mut axfr_found = false;
+    // Always ask the box itself. dig's own limits keep a dead resolver from
+    // costing the full runner timeout for every query.
+    let server = format!("@{ip}");
+    let timeout = runner::default_timeout().min(30);
 
-    for domain in &[hostname, "htb"] {
+    for zone in zones {
         let (success, output) = runner::run_cmd_status(
             &dig,
             &[
                 "axfr",
-                domain,
-                &format!("@{ip}"),
-                "+short",
+                zone.as_str(),
+                server.as_str(),
                 "+noall",
                 "+answer",
+                "+time=3",
+                "+tries=1",
             ],
-            runner::default_timeout(),
+            timeout,
         )
         .await?;
 
         if !success {
             continue; // refused/failed AXFR is an expected negative result
         }
-        let before = discovered.len();
-        for cap in RE_HOST.find_iter(&output) {
-            let name = cap.as_str().trim_end_matches('.').to_lowercase();
+        for name in axfr_owner_names(&output) {
             if !discovered.contains(&name) {
                 discovered.push(name);
             }
         }
-        axfr_found |= discovered.len() > before;
     }
 
-    if axfr_found {
+    if !discovered.is_empty() {
         println!("{} Zone transfer successful!", "[+]".green());
         for h in &discovered {
             println!("    {}", h.cyan());
@@ -75,9 +87,13 @@ pub async fn recon(
         );
     }
 
-    // reverse DNS lookup
-    let (ptr_ok, ptr_output) =
-        runner::run_cmd_status(&dig, &["-x", ip, "+short"], runner::default_timeout()).await?;
+    // Reverse DNS lookup against the box, not the system resolver.
+    let (ptr_ok, ptr_output) = runner::run_cmd_status(
+        &dig,
+        &["-x", ip, server.as_str(), "+short", "+time=3", "+tries=1"],
+        timeout,
+    )
+    .await?;
     if !ptr_ok {
         report
             .add_error(
@@ -121,23 +137,30 @@ pub async fn recon(
 
 #[cfg(test)]
 mod tests {
-    use super::RE_HOST;
+    const AXFR: &str = "\
+friendzone.red.\t604800\tIN\tSOA\tlocalhost. root.localhost. 2 604800 86400 2419200 604800
+friendzone.red.\t604800\tIN\tNS\tlocalhost.
+administrator1.friendzone.red. 604800 IN A 127.0.0.1
+hr.friendzone.red.\t604800\tIN\tA\t127.0.0.1
+*.dev.friendzone.red.\t604800\tIN\tA\t127.0.0.1
+_ldap._tcp.friendzone.red. 600 IN SRV 0 100 389 dc.friendzone.red.
+; Transfer failed.";
 
     #[test]
-    fn extracts_generic_domains_from_axfr_output() {
-        let output = "sub.corp.local.\nadmin.inlanefreight.local.\nhost.htb.";
-        let hosts: Vec<String> = RE_HOST
-            .find_iter(output)
-            .map(|m| m.as_str().trim_end_matches('.').to_lowercase())
-            .collect();
-        assert!(hosts.contains(&"sub.corp.local".to_string()));
-        assert!(hosts.contains(&"admin.inlanefreight.local".to_string()));
-        assert!(hosts.contains(&"host.htb".to_string()));
+    fn axfr_yields_owner_names_not_rdata() {
+        assert_eq!(
+            super::axfr_owner_names(AXFR),
+            vec![
+                "friendzone.red",
+                "administrator1.friendzone.red",
+                "hr.friendzone.red",
+                "dev.friendzone.red",
+            ]
+        );
     }
 
     #[test]
-    fn does_not_match_plain_ips() {
-        let output = "10.10.10.3\n192.168.1.1";
-        assert!(RE_HOST.find_iter(output).next().is_none());
+    fn axfr_ignores_comments_and_plain_ip_output() {
+        assert!(super::axfr_owner_names("; Transfer failed.\n10.10.10.3").is_empty());
     }
 }

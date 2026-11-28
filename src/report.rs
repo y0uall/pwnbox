@@ -6,6 +6,8 @@ use anyhow::Result;
 use serde::Serialize;
 use tokio::sync::Mutex;
 
+use crate::runner;
+
 /// Collects scan findings (text + JSON). Safe to share across tasks.
 #[derive(Clone)]
 pub struct Report {
@@ -24,6 +26,7 @@ pub struct JsonReport {
     pub ports: Vec<PortEntry>,
     pub services: BTreeMap<String, Vec<String>>,
     pub hostnames: Vec<String>,
+    pub users: Vec<String>,
     pub vulnerabilities: Vec<String>,
     pub next_steps: Vec<String>,
     pub errors: Vec<String>,
@@ -67,7 +70,7 @@ impl Report {
 
     pub async fn add(&self, text: &str) {
         let mut lines = self.lines.lock().await;
-        lines.push(text.to_string());
+        lines.push(runner::redact_text(text));
     }
 
     /// Record a service result in both report formats at the call site, so
@@ -139,12 +142,13 @@ impl Report {
     }
 
     pub async fn add_service_finding(&self, service: &str, finding: &str) {
+        let finding = runner::redact_text(finding);
         let mut data = self.json_data.lock().await;
         // dedup like every other field: the same finding can reach here from two
         // code paths, and it shouldn't show up twice in the JSON/summary
         let entry = data.services.entry(service.to_string()).or_default();
-        if !entry.iter().any(|f| f == finding) {
-            entry.push(finding.to_string());
+        if !entry.iter().any(|f| f == &finding) {
+            entry.push(finding);
         }
     }
 
@@ -155,12 +159,36 @@ impl Report {
         }
     }
 
+    pub async fn add_user(&self, user: &str) {
+        let user = user.trim().split('@').next().unwrap_or("").trim();
+        if user.is_empty() {
+            return;
+        }
+        let mut data = self.json_data.lock().await;
+        if !data
+            .users
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(user))
+        {
+            data.users.push(user.to_string());
+        }
+    }
+
+    pub async fn users(&self) -> Vec<String> {
+        self.json_data.lock().await.users.clone()
+    }
+
+    pub async fn vulnerabilities(&self) -> Vec<String> {
+        self.json_data.lock().await.vulnerabilities.clone()
+    }
+
     pub async fn add_vuln(&self, vuln: &str) {
+        let vuln = runner::redact_text(vuln);
         let mut data = self.json_data.lock().await;
         // distinct code paths can report the same finding (e.g. Redis flags
         // "unauthenticated access" from more than one branch) — keep it once
-        if !data.vulnerabilities.iter().any(|v| v == vuln) {
-            data.vulnerabilities.push(vuln.to_string());
+        if !data.vulnerabilities.iter().any(|v| v == &vuln) {
+            data.vulnerabilities.push(vuln);
         }
     }
 
@@ -171,9 +199,13 @@ impl Report {
         }
     }
 
+    pub async fn next_steps(&self) -> Vec<String> {
+        self.json_data.lock().await.next_steps.clone()
+    }
+
     /// Record a scanner/tool failure separately from a negative finding.
     pub async fn add_error(&self, component: &str, error: &str) {
-        let clean = error.replace(['\r', '\n'], " ");
+        let clean = runner::redact_text(error).replace(['\r', '\n'], " ");
         let entry = format!("{component}: {clean}");
         let mut data = self.json_data.lock().await;
         if !data.errors.contains(&entry) {
@@ -198,14 +230,15 @@ impl Report {
     /// section header and its body lines together — they can never be interleaved
     /// with another task's output, which a shared report would allow.
     ///
-    /// Only ever called from the main task after the source task has finished, so
-    /// the two mutexes are never contended and the lock order can't deadlock.
+    /// The interrupt path can merge after aborting tasks, including reports that
+    /// were already merged once. Draining the text lines makes that second merge
+    /// a no-op; the JSON fields below deduplicate themselves.
     pub async fn merge_from(&self, other: &Report) {
         {
-            let src = other.lines.lock().await;
+            let mut src = other.lines.lock().await;
             if !src.is_empty() {
                 let mut dst = self.lines.lock().await;
-                dst.extend(src.iter().cloned());
+                dst.append(&mut src);
             }
         }
 
@@ -231,6 +264,11 @@ impl Report {
         for h in &src.hostnames {
             if !dst.hostnames.contains(h) {
                 dst.hostnames.push(h.clone());
+            }
+        }
+        for user in &src.users {
+            if !dst.users.contains(user) {
+                dst.users.push(user.clone());
             }
         }
         for v in &src.vulnerabilities {
@@ -268,6 +306,27 @@ mod tests {
             r.json_mut().await.services["ftp"],
             vec!["Anonymous login: YES", "backup.zip"]
         );
+    }
+
+    #[tokio::test]
+    async fn users_dedup_and_survive_report_merges() {
+        let source = Report::new();
+        source.add_user("alice").await;
+        source.add_user("alice").await;
+        source.add_user("bob").await;
+        let main = Report::new();
+        main.add_user("alice").await;
+        main.merge_from(&source).await;
+        assert_eq!(main.users().await, vec!["alice", "bob"]);
+    }
+
+    #[tokio::test]
+    async fn users_strip_upn_suffix_and_dedup_case_insensitively() {
+        let report = Report::new();
+        report.add_user("svc-web").await;
+        report.add_user("SVC-WEB@htb.local").await;
+        report.add_user("svc-web@other.local").await;
+        assert_eq!(report.users().await, vec!["svc-web"]);
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 [package]
 name = "pwnbox"
-version = "0.9.1"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Automated recon & enumeration for HackTheBox"
@@ -12,7 +12,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "ne
 clap = { version = "4", features = ["derive"] }
 colored = "3"
 anyhow = "1"
-chrono = "0.4"
+jiff = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"

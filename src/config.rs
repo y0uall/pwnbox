@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use anyhow::Result;
-use chrono::Local;
 use colored::Colorize;
+use jiff::ZonedDateTime;
 use regex::Regex;
 use serde::Deserialize;
 
@@ -107,6 +107,8 @@ pub struct ToolsConfig {
     pub showmount: String,
     #[serde(default)]
     pub smtp_user_enum: String,
+    #[serde(default)]
+    pub searchsploit: String,
 }
 
 impl ToolsConfig {
@@ -128,6 +130,7 @@ impl ToolsConfig {
             && self.snmpwalk.is_empty()
             && self.showmount.is_empty()
             && self.smtp_user_enum.is_empty()
+            && self.searchsploit.is_empty()
     }
 }
 
@@ -228,6 +231,13 @@ impl FileConfig {
     /// the candidates from CWD/HOME) so the parse / fallback / tools-trust logic
     /// is unit-testable without changing the process working directory.
     fn load_from_candidates(candidates: &[PathBuf], explicit: bool) -> Result<Self> {
+        // An explicit path that does not exist is a typo, not "use defaults".
+        if explicit
+            && let Some(path) = candidates.first()
+            && !path.exists()
+        {
+            anyhow::bail!("config file {} does not exist", path.display());
+        }
         for path in candidates {
             if path.exists() {
                 let content = match std::fs::read_to_string(path) {
@@ -301,11 +311,28 @@ impl FileConfig {
 
     /// Writes a fresh config.toml with sane defaults.
     pub fn init(path: &Path) -> Result<()> {
+        use std::io::Write;
+
         let default_content = include_str!("../config.toml");
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, default_content)?;
+        // create_new: never clobber a config the user has already edited.
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                anyhow::bail!(
+                    "{} already exists — remove it first or choose another path with --config",
+                    path.display()
+                );
+            }
+            Err(e) => return Err(e.into()),
+        };
+        file.write_all(default_content.as_bytes())?;
         println!("{} Config written to {}", "[+]".green(), path.display());
         Ok(())
     }
@@ -346,7 +373,7 @@ pub struct BoxConfig {
 
 impl BoxConfig {
     pub fn new(name: &str, ip: &str, output_dir: Option<&str>) -> Self {
-        let timestamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+        let timestamp = ZonedDateTime::now().strftime("%Y%m%d-%H%M%S").to_string();
         let box_lower = name.to_lowercase();
         let hostname = format!("{box_lower}.htb");
 
@@ -370,6 +397,28 @@ impl BoxConfig {
     }
 }
 
+#[derive(Clone)]
+pub enum Secret {
+    Password(String),
+    NtHash(String),
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Secret::Password(_) => f.write_str("Password(***redacted***)"),
+            Secret::NtHash(_) => f.write_str("NtHash(***redacted***)"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Creds {
+    pub user: String,
+    pub secret: Secret,
+    pub domain: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ScanConfig {
     pub verbose: bool,
@@ -379,6 +428,7 @@ pub struct ScanConfig {
     pub ferox_threads: u16,
     pub wordlists: WordlistsConfig,
     pub tools: ToolsConfig,
+    pub creds: Option<Creds>,
 }
 
 /// Modules the user can disable with `--skip`.
@@ -444,6 +494,7 @@ impl ScanConfig {
             ferox_threads,
             wordlists: file_cfg.wordlists.clone(),
             tools: file_cfg.tools.clone(),
+            creds: None,
         }
     }
 
@@ -470,6 +521,7 @@ impl ScanConfig {
             "snmpwalk" => &self.tools.snmpwalk,
             "showmount" => &self.tools.showmount,
             "smtp-user-enum" => &self.tools.smtp_user_enum,
+            "searchsploit" => &self.tools.searchsploit,
             _ => "",
         };
         if override_path.is_empty() {
@@ -640,11 +692,8 @@ mod tests {
     }
 
     #[test]
-    fn test_file_config_load_nonexistent_falls_back_to_defaults() {
-        // When an explicit path doesn't exist, load() falls back to defaults
-        let cfg = FileConfig::load(Some("/nonexistent/config.toml")).unwrap();
-        assert_eq!(cfg.defaults.timeout, None);
-        assert_eq!(cfg.defaults.fast, None);
+    fn test_file_config_load_nonexistent_explicit_path_is_an_error() {
+        assert!(FileConfig::load(Some("/nonexistent/config.toml")).is_err());
     }
 
     #[test]

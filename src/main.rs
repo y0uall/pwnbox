@@ -7,6 +7,7 @@ use anyhow::Result;
 use clap::Parser;
 use clap::builder::styling::{AnsiColor, Style, Styles};
 use colored::Colorize;
+use jiff::ZonedDateTime;
 use regex::Regex;
 use tokio::task::{AbortHandle, JoinHandle};
 use unicode_width::UnicodeWidthStr;
@@ -35,7 +36,7 @@ mod runner;
 mod scans;
 mod tools;
 
-use config::{BoxConfig, FileConfig, ScanConfig};
+use config::{BoxConfig, Creds, FileConfig, ScanConfig, Secret};
 use report::Report;
 
 /// Tasteful colors for `--help` / `-h` and error output, themed to match
@@ -261,6 +262,42 @@ struct Cli {
     json: bool,
 
     // ── Advanced — hidden from `-h`, full list in `--help` ─
+    /// Username for authenticated SMB/LDAP/Kerberos/WinRM/MSSQL checks
+    #[arg(short, long, value_name = "USER", hide_short_help = true)]
+    user: Option<String>,
+
+    /// Password for authenticated checks
+    #[arg(
+        short,
+        long,
+        value_name = "PASS",
+        requires = "user",
+        conflicts_with = "hash",
+        hide_short_help = true
+    )]
+    pass: Option<String>,
+
+    /// NT hash for pass-the-hash checks
+    #[arg(
+        short = 'H',
+        long,
+        value_name = "HASH",
+        requires = "user",
+        conflicts_with = "pass",
+        hide_short_help = true
+    )]
+    hash: Option<String>,
+
+    /// Domain for authenticated checks and Kerberos
+    #[arg(
+        short,
+        long,
+        value_name = "DOMAIN",
+        requires = "user",
+        hide_short_help = true
+    )]
+    domain: Option<String>,
+
     /// Reuse existing nmap output instead of re-scanning
     #[arg(long, hide_short_help = true)]
     resume: bool,
@@ -270,7 +307,12 @@ struct Cli {
     verbose: bool,
 
     /// Re-scan ports every N minutes and alert on changes
-    #[arg(long, value_name = "MINUTES", hide_short_help = true)]
+    #[arg(
+        long,
+        value_name = "MINUTES",
+        hide_short_help = true,
+        conflicts_with = "fast"
+    )]
     watch: Option<u64>,
 
     /// Global timeout per command in seconds
@@ -366,11 +408,12 @@ fn print_port_lines(output: &str, line_re: &Regex) {
         for line in &lines {
             if let Some(caps) = RE_PORT_DETAIL.captures(line) {
                 println!(
-                    "  {}/{} {} {}",
+                    "  {}/{} {} {} {}",
                     caps[1].green(),
                     caps[2].dimmed(),
-                    caps[3].yellow(),
-                    caps[4].dimmed()
+                    caps[3].dimmed(),
+                    caps[4].yellow(),
+                    caps[5].trim().dimmed()
                 );
             } else {
                 println!("  {line}");
@@ -506,7 +549,9 @@ fn print_start_banner(name: &str, ip: &str, fast: bool, resume: bool, skip: &[St
     );
     println!("{}", banner_kv("target", &target));
 
-    let started = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let started = ZonedDateTime::now()
+        .strftime("%Y-%m-%d %H:%M:%S")
+        .to_string();
     println!("{}", banner_kv("started", &started.cyan().to_string()));
 
     let mut badges: Vec<String> = Vec::new();
@@ -615,6 +660,9 @@ fn parse_port_entries(output: &str) -> Vec<(u16, String, String, String, String)
     entries
 }
 
+/// A background scan: the handle to its isolated report plus its join handle.
+type ScanTask<T> = (Report, JoinHandle<Result<T>>);
+
 /// Abort handles for every background task the pipeline spawns (vuln scan, UDP
 /// scan, service scans, web brute-forces). The signal path aborts them all so
 /// their child processes are actually killed: `kill_on_drop` (runner.rs) only
@@ -625,7 +673,14 @@ fn parse_port_entries(output: &str) -> Vec<(u16, String, String, String, String)
 /// A std Mutex is enough here: the lock is only ever held for a push/iteration,
 /// never across an `.await`.
 #[derive(Clone, Default)]
-struct TaskRegistry(Arc<Mutex<Vec<AbortHandle>>>);
+struct TaskRegistry {
+    handles: Arc<Mutex<Vec<AbortHandle>>>,
+    /// Second handle to every background task's isolated report (`Report` is
+    /// an `Arc` inside, so a clone shares the data). Lets the pipeline merge
+    /// a task's findings even when the task failed, and lets the interrupt
+    /// path collect whatever unjoined tasks had gathered so far.
+    reports: Arc<Mutex<Vec<Report>>>,
+}
 
 impl TaskRegistry {
     /// Spawn a task and register its abort handle in one step.
@@ -641,19 +696,41 @@ impl TaskRegistry {
 
     /// Register a task that was spawned elsewhere (e.g. inside web::enumerate).
     fn track<T>(&self, handle: &JoinHandle<T>) {
-        self.0.lock().unwrap().push(handle.abort_handle());
+        self.handles.lock().unwrap().push(handle.abort_handle());
     }
 
     /// Abort every registered task; a no-op for tasks that already finished.
     fn abort_all(&self) {
-        for handle in self.0.lock().unwrap().iter() {
+        for handle in self.handles.lock().unwrap().iter() {
             handle.abort();
         }
     }
-}
 
-/// LDAP task result: the task's isolated report plus the discovered domain.
-type LdapTask = JoinHandle<Result<(Report, Option<String>)>>;
+    /// Create an isolated report and remember a handle to it.
+    fn new_report(&self) -> Report {
+        let report = Report::new();
+        self.reports.lock().unwrap().push(report.clone());
+        report
+    }
+
+    /// Spawn a scan with its own isolated report. The caller gets the report
+    /// back immediately, so it can be merged no matter how the task ends.
+    fn spawn_scan<F, Fut, T>(&self, scan: F) -> ScanTask<T>
+    where
+        F: FnOnce(Report) -> Fut,
+        Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let report = self.new_report();
+        let handle = self.spawn(scan(report.clone()));
+        (report, handle)
+    }
+
+    /// Handles to all task reports (cloned, so no lock is held across awaits).
+    fn reports(&self) -> Vec<Report> {
+        self.reports.lock().unwrap().clone()
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -701,7 +778,7 @@ async fn main() -> Result<()> {
     let file_cfg = FileConfig::load(cli.config.as_deref())?;
 
     let cfg = BoxConfig::new(box_name, ip, cli.output.as_deref());
-    let scan_cfg = ScanConfig::new(
+    let mut scan_cfg = ScanConfig::new(
         cli.verbose.then_some(true),
         &cli.skip,
         cli.timeout,
@@ -709,6 +786,17 @@ async fn main() -> Result<()> {
         cli.ferox_threads,
         &file_cfg,
     );
+    scan_cfg.creds = cli.user.as_ref().map(|user| Creds {
+        user: user.clone(),
+        secret: if let Some(hash) = &cli.hash {
+            Secret::NtHash(hash.clone())
+        } else {
+            Secret::Password(cli.pass.clone().unwrap_or_default())
+        },
+        domain: cli.domain.clone(),
+    });
+    let sensitive = [cli.pass.clone(), cli.hash.clone()];
+    runner::set_sensitive_values(&sensitive.into_iter().flatten().collect::<Vec<_>>());
     let report = Report::new();
 
     // apply the resolved timeout/verbosity globally so every command honours them
@@ -775,6 +863,9 @@ async fn main() -> Result<()> {
                     "{} Scan failed: {e} — writing partial report...",
                     "[-]".red().bold()
                 );
+                for tr in tasks.reports() {
+                    report_for_error.merge_from(&tr).await;
+                }
                 finalize_report(&report_for_error, &report_path_for_error, json_for_error).await;
             }
             return res;
@@ -797,6 +888,11 @@ async fn main() -> Result<()> {
     // because process::exit runs no destructors — exiting immediately would
     // leave the still-running children behind as (partly root-owned) orphans.
     tokio::time::sleep(Duration::from_millis(500)).await;
+    // Fold in whatever aborted or unjoined tasks collected. Reports that were
+    // already merged have no text lines left, and JSON fields deduplicate.
+    for tr in tasks.reports() {
+        report_for_signal.merge_from(&tr).await;
+    }
     println!("{} Writing partial report...", "[!]".yellow());
     if let Err(e) = report_for_signal.write_partial(&report_path).await {
         eprintln!("Failed to write partial report: {e}");
@@ -840,6 +936,30 @@ async fn persist_watch_report(report: &Report, report_path: &Path, json_path: Op
     }
 }
 
+fn clock_skew_hint(
+    nmap_output: &str,
+    tcp_ports: &HashSet<(u16, String)>,
+    ip: &str,
+) -> Option<String> {
+    (nmap_output.contains("clock-skew") && has_port(tcp_ports, 88, "tcp"))
+        .then(|| format!("Kerberos needs time synchronization: `sudo ntpdate {ip}`"))
+}
+
+/// Zones worth an AXFR attempt: every known hostname plus its parent domain
+/// ("dc01.sequel.htb" -> also "sequel.htb"). Bare TLDs are skipped.
+fn axfr_candidates(hostnames: &[String]) -> Vec<String> {
+    let mut zones: Vec<String> = Vec::new();
+    for host in hostnames {
+        let parent = host.split_once('.').map(|(_, parent)| parent);
+        for zone in [Some(host.as_str()), parent].into_iter().flatten() {
+            if zone.contains('.') && !zones.iter().any(|z| z == zone) {
+                zones.push(zone.to_string());
+            }
+        }
+    }
+    zones
+}
+
 /// Execute the full scan pipeline.
 ///
 /// This runs inside `tokio::select!` in `main` alongside a signal handler, so it
@@ -861,13 +981,18 @@ async fn run_scan(
     // raw tool output (nmap/ferox/vhost files) — created in `main`, used by
     // every scan module below
     let raw_dir = cfg.output_dir.join("raw");
+    let resume = cli.resume;
 
     // start building the report
     report
         .add(&format!("pwnbox  {}  →  {}", cfg.name, cfg.ip))
         .await;
     report
-        .add(&chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string())
+        .add(
+            &ZonedDateTime::now()
+                .strftime("%Y-%m-%d %H:%M:%S")
+                .to_string(),
+        )
         .await;
     if scan_cfg.fast {
         report.add("Mode: fast").await;
@@ -878,7 +1003,9 @@ async fn run_scan(
         let mut json = report.json_mut().await;
         json.box_name = cfg.name.clone();
         json.ip = cfg.ip.clone();
-        json.timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        json.timestamp = ZonedDateTime::now()
+            .strftime("%Y-%m-%d %H:%M:%S")
+            .to_string();
         json.mode = if scan_cfg.fast {
             "fast".to_string()
         } else {
@@ -909,30 +1036,28 @@ async fn run_scan(
     }
     phase_done(t);
 
-    // --- Phase 1: /etc/hosts + DNS recon ---
+    // --- Phase 1: seed /etc/hosts with the box name ---
     let t = Instant::now();
-    phase_header("[1/6]", "/etc/hosts + DNS recon...");
+    phase_header("[1/6]", "/etc/hosts setup...");
     let _ = hosts::add_hosts(&cfg.ip, std::slice::from_ref(&cfg.hostname)).await;
     report.add_hostname(&cfg.hostname).await;
-
-    // dns::recon checks for `dig` itself, so we don't gate on the dns module's
-    // optional tools (dnsx/subfinder) — and a recon error must not abort the scan
-    if scan_cfg.should_skip("dns") {
-        // explicitly skipped by user
-    } else {
-        match scans::dns::recon(&cfg.ip, &cfg.hostname, &scan_cfg, &report).await {
-            Ok(dns_hosts) => {
-                for h in &dns_hosts {
-                    report.add_hostname(h).await;
-                }
-            }
-            Err(e) => {
-                println!("{} DNS recon failed: {e}", "[!]".yellow());
-                report.add_error("DNS", &e.to_string()).await;
-            }
-        }
-    }
     phase_done(t);
+
+    // UDP is independent of TCP, so start it before the potentially long TCP scan.
+    let udp_task: Option<ScanTask<String>> = if !scan_cfg.fast && !scan_cfg.should_skip("udp") {
+        phase_header("[3/6]", "UDP scan (background)...");
+        let udp_ip = cfg.ip.clone();
+        let udp_dir = raw_dir.clone();
+        let udp_cfg = scan_cfg.clone();
+        Some(registry.spawn_scan(move |tr| async move {
+            scans::udp::scan(&udp_ip, &udp_dir, &tr, resume, &udp_cfg).await
+        }))
+    } else {
+        if !scan_cfg.fast {
+            println!("\n{} UDP scan skipped", "[*]".dimmed());
+        }
+        None
+    };
 
     // --- Phase 2: TCP port discovery ---
     let t = Instant::now();
@@ -953,9 +1078,13 @@ async fn run_scan(
         }
     };
 
-    // pull hostnames from nmap output (SSL certs, redirects, etc.) — best-effort
+    // Pull hostnames and AD domain hints from nmap output — best-effort.
+    let mut nmap_domain = None;
     let nmap_hosts = match scans::tcp::extract_hostnames(&nmap_output, &cfg.ip).await {
-        Ok(hosts) => hosts,
+        Ok((hosts, domain)) => {
+            nmap_domain = domain;
+            hosts
+        }
         Err(e) => {
             println!("{} Hostname extraction failed: {e}", "[!]".yellow());
             report.add_error("HOSTNAMES", &e.to_string()).await;
@@ -970,6 +1099,9 @@ async fn run_scan(
     // parse ports once so we can decide which service scans to run
     let tcp_ports = parse_open_ports(&nmap_output);
     let tcp_services = port_service_map(&nmap_output, "tcp");
+    if let Some(step) = clock_skew_hint(&nmap_output, &tcp_ports, &cfg.ip) {
+        report.add_next_step(&step).await;
+    }
 
     // grab hostnames from SSL certs on HTTPS ports — a port counts as SSL if it's
     // a well-known TLS port or its own nmap service name mentions ssl. The
@@ -1005,6 +1137,28 @@ async fn run_scan(
         }
     }
 
+    // DNS recon needs the TCP results: AXFR runs over 53/tcp, and the zones
+    // worth asking for are the names nmap and the TLS certs just revealed.
+    if !scan_cfg.should_skip("dns") {
+        if has_port(&tcp_ports, 53, "tcp") {
+            let known: Vec<String> = report.json_mut().await.hostnames.clone();
+            let zones = axfr_candidates(&known);
+            match scans::dns::recon(&cfg.ip, &zones, &scan_cfg, &report).await {
+                Ok(dns_hosts) => {
+                    for h in &dns_hosts {
+                        report.add_hostname(h).await;
+                    }
+                }
+                Err(e) => {
+                    println!("{} DNS recon failed: {e}", "[!]".yellow());
+                    report.add_error("DNS", &e.to_string()).await;
+                }
+            }
+        } else {
+            println!("{} 53/tcp not open -- skipping DNS recon", "[*]".dimmed());
+        }
+    }
+
     // fill JSON report with port data
     for (port, proto, state, service, version) in parse_port_entries(&nmap_output) {
         report
@@ -1012,10 +1166,8 @@ async fn run_scan(
             .await;
     }
 
-    let resume = cli.resume;
-
     // kick off vuln scan in the background (skipped in fast mode)
-    let vuln_handle: Option<JoinHandle<Result<Report>>> =
+    let vuln_task: Option<ScanTask<()>> =
         if !scan_cfg.fast && !scan_cfg.should_skip("vuln") && !tcp_ports.is_empty() {
             phase_header("[2b/6]", "Nmap vuln scripts (background)...");
             let port_list: String = tcp_ports
@@ -1026,13 +1178,8 @@ async fn run_scan(
             let vuln_ip = cfg.ip.clone();
             let vuln_dir = raw_dir.clone();
             let vuln_cfg = scan_cfg.clone();
-            Some(registry.spawn(async move {
-                // write into an isolated report, merged back after join so this
-                // section can't interleave with other concurrent writers
-                let tr = Report::new();
-                scans::tcp::vuln_scan(&vuln_ip, &port_list, &vuln_dir, &tr, resume, &vuln_cfg)
-                    .await?;
-                Ok(tr)
+            Some(registry.spawn_scan(move |tr| async move {
+                scans::tcp::vuln_scan(&vuln_ip, &port_list, &vuln_dir, &tr, resume, &vuln_cfg).await
             }))
         } else {
             None
@@ -1068,6 +1215,10 @@ async fn run_scan(
             "[*]".yellow()
         );
 
+        if cli.watch.is_some() {
+            println!("{} --watch is ignored in fast mode", "[!]".yellow());
+        }
+
         // still dump a summary + write the report
         print_summary(&cfg, &nmap_output, "", &os_guess, &[], &report).await;
         report.write_to_file(&cfg.report_path).await?;
@@ -1096,23 +1247,6 @@ async fn run_scan(
         return Ok(());
     }
 
-    // --- Phase 3: UDP scan (runs in background) ---
-    let udp_handle: Option<JoinHandle<Result<(String, Report)>>> = if !scan_cfg.should_skip("udp") {
-        phase_header("[3/6]", "UDP scan (background)...");
-        let udp_ip = cfg.ip.clone();
-        let udp_dir = raw_dir.clone();
-        let udp_cfg = scan_cfg.clone();
-        Some(registry.spawn(async move {
-            // isolated report, merged back after join
-            let tr = Report::new();
-            let out = scans::udp::scan(&udp_ip, &udp_dir, &tr, resume, &udp_cfg).await?;
-            Ok((out, tr))
-        }))
-    } else {
-        println!("\n{} UDP scan skipped", "[*]".dimmed());
-        None
-    };
-
     // Web probing and service enumeration are independent after TCP discovery.
     // Keep an isolated report while they overlap, then merge in phase order.
     let web_handle = if !scan_cfg.should_skip("web") {
@@ -1122,10 +1256,8 @@ async fn run_scan(
         let nmap = nmap_output.clone();
         let rd = raw_dir.clone();
         let sc = scan_cfg.clone();
-        Some(registry.spawn(async move {
-            let tr = Report::new();
-            let result = scans::web::enumerate(&ip, &hostname, &nmap, &rd, &tr, &sc).await;
-            (tr, result)
+        Some(registry.spawn_scan(move |tr| async move {
+            scans::web::enumerate(&ip, &hostname, &nmap, &rd, &tr, &sc).await
         }))
     } else {
         println!("\n{} Web enumeration skipped", "[*]".dimmed());
@@ -1136,10 +1268,9 @@ async fn run_scan(
     let t = Instant::now();
     phase_header("[5/6]", "Service enumeration (parallel)...");
 
-    // spawn one task per service, collect results later
-    // each task writes into its own Report (returned via the JoinHandle) so its
-    // section can't interleave with another task's; merged back on collection
-    let mut svc_handles: Vec<(&str, JoinHandle<Result<Report>>)> = Vec::new();
+    // Each task writes into its own Report; the registry retains a second handle
+    // so partial findings survive errors and interruption.
+    let mut svc_handles: Vec<(&str, ScanTask<()>)> = Vec::new();
 
     // Services without a configurable port are triggered by nmap service name
     // *or* by their well-known fallback port.
@@ -1149,14 +1280,10 @@ async fn run_scan(
         if scan_cfg.should_skip("ssh") {
             break;
         }
-        let r = Report::new();
         let ip = cfg.ip.clone();
         svc_handles.push((
             "SSH",
-            registry.spawn(async move {
-                scans::ssh::check(&ip, ssh_port, &r).await?;
-                Ok(r)
-            }),
+            registry.spawn_scan(move |r| async move { scans::ssh::check(&ip, ssh_port, &r).await }),
         ));
     }
 
@@ -1165,14 +1292,12 @@ async fn run_scan(
         if scan_cfg.should_skip("ftp") {
             break;
         }
-        let r = Report::new();
         let ip = cfg.ip.clone();
         let sc = scan_cfg.clone();
         svc_handles.push((
             "FTP",
-            registry.spawn(async move {
-                scans::ftp::check_anonymous(&ip, ftp_port, &sc, &r).await?;
-                Ok(r)
+            registry.spawn_scan(move |r| async move {
+                scans::ftp::check_anonymous(&ip, ftp_port, &sc, &r).await
             }),
         ));
     }
@@ -1181,16 +1306,13 @@ async fn run_scan(
     if !detect_service_ports(&tcp_services, &["microsoft-ds", "smb"], &[445], &tcp_ports).is_empty()
         && !scan_cfg.should_skip("smb")
     {
-        let r = Report::new();
         let ip = cfg.ip.clone();
         let sc = scan_cfg.clone();
         let rd = raw_dir.clone();
         svc_handles.push((
             "SMB",
-            registry.spawn(async move {
-                scans::smb::enumerate(&ip, &sc, &rd, &r).await?;
-                Ok(r)
-            }),
+            registry
+                .spawn_scan(move |r| async move { scans::smb::enumerate(&ip, &sc, &rd, &r).await }),
         ));
     }
 
@@ -1198,15 +1320,11 @@ async fn run_scan(
     if !detect_service_ports(&tcp_services, &["msrpc", "rpc"], &[135], &tcp_ports).is_empty()
         && !scan_cfg.should_skip("rpc")
     {
-        let r = Report::new();
         let ip = cfg.ip.clone();
         let sc = scan_cfg.clone();
         svc_handles.push((
             "RPC",
-            registry.spawn(async move {
-                scans::rpc::enumerate(&ip, &sc, &r).await?;
-                Ok(r)
-            }),
+            registry.spawn_scan(move |r| async move { scans::rpc::enumerate(&ip, &sc, &r).await }),
         ));
     }
 
@@ -1215,15 +1333,11 @@ async fn run_scan(
         .is_empty()
         && !scan_cfg.should_skip("nfs")
     {
-        let r = Report::new();
         let ip = cfg.ip.clone();
         let sc = scan_cfg.clone();
         svc_handles.push((
             "NFS",
-            registry.spawn(async move {
-                scans::nfs::enumerate(&ip, &sc, &r).await?;
-                Ok(r)
-            }),
+            registry.spawn_scan(move |r| async move { scans::nfs::enumerate(&ip, &sc, &r).await }),
         ));
     }
 
@@ -1232,14 +1346,11 @@ async fn run_scan(
         if scan_cfg.should_skip("mysql") {
             break;
         }
-        let r = Report::new();
         let ip = cfg.ip.clone();
         svc_handles.push((
             "MySQL",
-            registry.spawn(async move {
-                scans::mysql::check(&ip, mysql_port, &r).await?;
-                Ok(r)
-            }),
+            registry
+                .spawn_scan(move |r| async move { scans::mysql::check(&ip, mysql_port, &r).await }),
         ));
     }
 
@@ -1253,13 +1364,11 @@ async fn run_scan(
         if scan_cfg.should_skip("postgres") {
             break;
         }
-        let r = Report::new();
         let ip = cfg.ip.clone();
         svc_handles.push((
             "PostgreSQL",
-            registry.spawn(async move {
-                scans::postgres::check(&ip, postgres_port, &r).await?;
-                Ok(r)
+            registry.spawn_scan(move |r| async move {
+                scans::postgres::check(&ip, postgres_port, &r).await
             }),
         ));
     }
@@ -1269,14 +1378,11 @@ async fn run_scan(
         if scan_cfg.should_skip("redis") {
             break;
         }
-        let r = Report::new();
         let ip = cfg.ip.clone();
         svc_handles.push((
             "Redis",
-            registry.spawn(async move {
-                scans::redis::check(&ip, redis_port, &r).await?;
-                Ok(r)
-            }),
+            registry
+                .spawn_scan(move |r| async move { scans::redis::check(&ip, redis_port, &r).await }),
         ));
     }
 
@@ -1291,14 +1397,12 @@ async fn run_scan(
     .copied()
         && !scan_cfg.should_skip("winrm")
     {
-        let r = Report::new();
         let ip = cfg.ip.clone();
         let sc = scan_cfg.clone();
         svc_handles.push((
             "WinRM",
-            registry.spawn(async move {
-                scans::winrm::check(&ip, winrm_port, &sc, &r).await?;
-                Ok(r)
+            registry.spawn_scan(move |r| async move {
+                scans::winrm::check(&ip, winrm_port, &sc, &r).await
             }),
         ));
     }
@@ -1310,14 +1414,12 @@ async fn run_scan(
         if scan_cfg.should_skip("mssql") {
             break;
         }
-        let r = Report::new();
         let ip = cfg.ip.clone();
         let sc = scan_cfg.clone();
         svc_handles.push((
             "MSSQL",
-            registry.spawn(async move {
-                scans::mssql::check(&ip, mssql_port, &sc, &r).await?;
-                Ok(r)
+            registry.spawn_scan(move |r| async move {
+                scans::mssql::check(&ip, mssql_port, &sc, &r).await
             }),
         ));
     }
@@ -1333,14 +1435,12 @@ async fn run_scan(
     .copied()
         && !scan_cfg.should_skip("smtp")
     {
-        let r = Report::new();
         let ip = cfg.ip.clone();
         let sc = scan_cfg.clone();
         svc_handles.push((
             "SMTP",
-            registry.spawn(async move {
-                scans::smtp::check(&ip, smtp_port, &sc, &r).await?;
-                Ok(r)
+            registry.spawn_scan(move |r| async move {
+                scans::smtp::check(&ip, smtp_port, &sc, &r).await
             }),
         ));
     }
@@ -1348,43 +1448,38 @@ async fn run_scan(
     // LDAP runs as its own task now (isolated report, merged after the join).
     // Kerberos only needs the domain string from it, so it can start as soon
     // as LDAP joins instead of waiting for the UDP scan (REVIEW.md finding 11).
-    let ldap_handle: Option<LdapTask> = if let Some(ldap_port) =
+    let ldap_task: Option<ScanTask<Option<String>>> = if let Some(ldap_port) =
         detect_service_ports(&tcp_services, &["ldap", "ldaps"], &[389, 636], &tcp_ports)
             .first()
             .copied()
         && !scan_cfg.should_skip("ldap")
     {
         println!("{} LDAP enumeration on port {ldap_port}...", "[*]".cyan());
-        let r = Report::new();
         let ip = cfg.ip.clone();
         let sc = scan_cfg.clone();
         let rd = raw_dir.clone();
-        Some(registry.spawn(async move {
-            let domain = scans::ldap::enumerate(&ip, ldap_port, &sc, &rd, &r).await?;
-            Ok((r, domain))
+        Some(registry.spawn_scan(move |r| async move {
+            scans::ldap::enumerate(&ip, ldap_port, &sc, &rd, &r).await
         }))
     } else {
         None
     };
 
     // All service tasks (including LDAP) have started before waiting for Web.
-    let web_bg_tasks = if let Some(handle) = web_handle {
-        match handle.await {
-            Ok((tr, result)) => {
-                report.merge_from(&tr).await;
-                match result {
-                    Ok(tasks) => {
-                        for task in &tasks {
-                            registry.track(&task.handle);
-                        }
-                        tasks
-                    }
-                    Err(e) => {
-                        println!("{} Web enumeration failed: {e}", "[!]".yellow());
-                        report.add_error("WEB", &e.to_string()).await;
-                        Vec::new()
-                    }
+    let web_bg_tasks = if let Some((tr, handle)) = web_handle {
+        let outcome = handle.await;
+        report.merge_from(&tr).await;
+        match outcome {
+            Ok(Ok(tasks)) => {
+                for task in &tasks {
+                    registry.track(&task.handle);
                 }
+                tasks
+            }
+            Ok(Err(e)) => {
+                println!("{} Web enumeration failed: {e}", "[!]".yellow());
+                report.add_error("WEB", &e.to_string()).await;
+                Vec::new()
             }
             Err(e) => {
                 report
@@ -1399,13 +1494,16 @@ async fn run_scan(
 
     // Collect LDAP after the web report, then start Kerberos while the other
     // service tasks and UDP continue in the background.
-    let mut ldap_domain: Option<String> = None;
-    if let Some(handle) = ldap_handle {
-        match handle.await {
-            Ok(Ok((tr, domain))) => {
-                report.merge_from(&tr).await;
+    let mut ldap_domain: Option<String> = nmap_domain;
+    if let Some((tr, handle)) = ldap_task {
+        let outcome = handle.await;
+        report.merge_from(&tr).await;
+        match outcome {
+            Ok(Ok(domain)) => {
                 println!("{} LDAP done", "[+]".green());
-                ldap_domain = domain;
+                if domain.is_some() {
+                    ldap_domain = domain;
+                }
             }
             Ok(Err(e)) => {
                 println!("{} LDAP enumeration failed: {e}", "[!]".yellow());
@@ -1420,39 +1518,12 @@ async fn run_scan(
         }
     }
 
-    // kerberos uses the domain we found from LDAP (if any) — spawned now and
-    // collected together with the UDP handle below
-    let kerb_handle: Option<JoinHandle<Result<Report>>> = if !detect_service_ports(
-        &tcp_services,
-        &["kerberos-sec", "kerberos"],
-        &[88],
-        &tcp_ports,
-    )
-    .is_empty()
-        && !scan_cfg.should_skip("kerberos")
-    {
-        println!("{} Kerberos enumeration...", "[*]".cyan());
-        let r = Report::new();
-        let ip = cfg.ip.clone();
-        let hostname = cfg.hostname.clone();
-        let domain = ldap_domain.clone();
-        let sc = scan_cfg.clone();
-        let rd = raw_dir.clone();
-        Some(registry.spawn(async move {
-            scans::kerberos::enumerate(&ip, &hostname, domain.as_deref(), &sc, &rd, &r).await?;
-            Ok(r)
-        }))
-    } else {
-        None
-    };
-
-    // collect results from parallel service scans, merging each task's report
-    for (name, handle) in svc_handles {
-        match handle.await {
-            Ok(Ok(tr)) => {
-                report.merge_from(&tr).await;
-                println!("{} {name} done", "[+]".green());
-            }
+    // Merge first: findings recorded before a failure must survive it.
+    for (name, (tr, handle)) in svc_handles {
+        let outcome = handle.await;
+        report.merge_from(&tr).await;
+        match outcome {
+            Ok(Ok(())) => println!("{} {name} done", "[+]".green()),
             Ok(Err(e)) => {
                 println!("{} {name} failed: {e}", "[!]".yellow());
                 report.add_error(name, &e.to_string()).await;
@@ -1465,9 +1536,46 @@ async fn run_scan(
     }
     phase_done(t);
 
-    // wait for the UDP scan and the Kerberos task in parallel — Kerberos was
-    // spawned right after the LDAP join and doesn't depend on UDP results
-    // (REVIEW.md finding 11)
+    let user_pool = report.users().await;
+    if !user_pool.is_empty() {
+        let path = cfg.output_dir.join("users.txt");
+        if let Err(e) = tokio::fs::write(&path, user_pool.join("\n") + "\n").await {
+            report
+                .add_error("USERS", &format!("could not write {}: {e}", path.display()))
+                .await;
+        } else {
+            println!("{} User pool -> {}", "[+]".green(), path.display());
+        }
+    }
+
+    // Kerberos starts after SMB/RPC collection so AS-REP roasting can use the
+    // shared user pool. It is still collected in parallel with UDP.
+    let kerb_task: Option<ScanTask<()>> = if !detect_service_ports(
+        &tcp_services,
+        &["kerberos-sec", "kerberos"],
+        &[88],
+        &tcp_ports,
+    )
+    .is_empty()
+        && !scan_cfg.should_skip("kerberos")
+    {
+        println!("{} Kerberos enumeration...", "[*]".cyan());
+        let ip = cfg.ip.clone();
+        let hostname = cfg.hostname.clone();
+        let domain = ldap_domain.clone();
+        let pool = user_pool.clone();
+        let sc = scan_cfg.clone();
+        let rd = raw_dir.clone();
+        Some(registry.spawn_scan(move |r| async move {
+            scans::kerberos::enumerate(&ip, &hostname, domain.as_deref(), &pool, &sc, &rd, &r).await
+        }))
+    } else {
+        None
+    };
+
+    // Wait for the UDP scan and Kerberos task in parallel.
+    let (udp_report, udp_handle) = udp_task.unzip();
+    let (kerb_report, kerb_handle) = kerb_task.unzip();
     if udp_handle.is_some() {
         println!("\n{} Waiting for UDP scan...", "[*]".yellow());
     }
@@ -1486,9 +1594,11 @@ async fn run_scan(
         },
     );
 
+    if let Some(tr) = &udp_report {
+        report.merge_from(tr).await;
+    }
     let udp_output = match udp_join {
-        Some(Ok(Ok((output, tr)))) => {
-            report.merge_from(&tr).await;
+        Some(Ok(Ok(output))) => {
             println!("{} UDP scan complete", "[+]".green());
             for (port, proto, state, service, version) in parse_port_entries(&output) {
                 report
@@ -1517,18 +1627,19 @@ async fn run_scan(
 
     if has_port(&udp_ports, 161, "udp") && !scan_cfg.should_skip("snmp") {
         println!("\n{} SNMP detected — enumerating...", "[*]".cyan());
-        if let Err(e) = scans::snmp::check(&cfg.ip, &scan_cfg, &report).await {
+        if let Err(e) = scans::snmp::check(&cfg.ip, &scan_cfg, &raw_dir, &report).await {
             println!("{} SNMP enumeration failed: {e}", "[!]".yellow());
             report.add_error("SNMP", &e.to_string()).await;
         }
     }
 
-    // merge the Kerberos task's report — kept after SNMP so the report's
-    // section order matches the previous serial version
+    // Merge after SNMP so the report's section order stays stable.
+    if let Some(tr) = &kerb_report {
+        report.merge_from(tr).await;
+    }
     if let Some(join) = kerb_join {
         match join {
-            Ok(Ok(tr)) => {
-                report.merge_from(&tr).await;
+            Ok(Ok(())) => {
                 println!("{} KERBEROS done", "[+]".green());
             }
             Ok(Err(e)) => {
@@ -1541,6 +1652,18 @@ async fn run_scan(
                     .add_error("KERBEROS", &format!("task panicked: {e}"))
                     .await;
             }
+        }
+    }
+    let updated_users = report.users().await;
+    if updated_users.len() != user_pool.len() {
+        let path = cfg.output_dir.join("users.txt");
+        if let Err(e) = tokio::fs::write(&path, updated_users.join("\n") + "\n").await {
+            report
+                .add_error(
+                    "USERS",
+                    &format!("could not update {}: {e}", path.display()),
+                )
+                .await;
         }
     }
 
@@ -1592,11 +1715,12 @@ async fn run_scan(
     }
 
     // wait for vuln scan
-    if let Some(handle) = vuln_handle {
+    if let Some((tr, handle)) = vuln_task {
         println!("\n{} Waiting for vuln scan...", "[*]".yellow());
-        match handle.await {
-            Ok(Ok(tr)) => {
-                report.merge_from(&tr).await;
+        let outcome = handle.await;
+        report.merge_from(&tr).await;
+        match outcome {
+            Ok(Ok(())) => {
                 println!("{} Vuln scan complete", "[+]".green());
             }
             Ok(Err(e)) => {
@@ -1674,7 +1798,7 @@ async fn run_scan(
             println!(
                 "\n{} Re-scanning at {}...",
                 "[watch]".cyan(),
-                chrono::Local::now().format("%H:%M:%S")
+                ZonedDateTime::now().strftime("%H:%M:%S")
             );
             let rescan = match runner::run_cmd_timeout(
                 &watch_nmap,
@@ -1736,7 +1860,7 @@ async fn run_scan(
                         // record the change in the report too, then rewrite it —
                         // the watch loop never reaches the final report write
                         // itself (REVIEW.md "Niedrig")
-                        let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+                        let stamp = ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S");
                         for (label, ports) in
                             [("NEW PORTS", &appeared), ("CLOSED PORTS", &disappeared)]
                         {
@@ -1880,7 +2004,9 @@ async fn process_vhost_results(cfg: &BoxConfig, paths: &[PathBuf], report: &Repo
                 .skip(1)
                 .filter_map(|l| l.split(',').next())
                 .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
+                // The request was "Host: FUZZ.<domain>" — qualify every word,
+                // including dotted ones such as "www.dev".
+                .map(|s| format!("{s}.{}", cfg.hostname))
                 .collect()
         } else {
             // gobuster emits an already-qualified hostname
@@ -1903,6 +2029,30 @@ async fn process_vhost_results(cfg: &BoxConfig, paths: &[PathBuf], report: &Repo
         if fqdns.is_empty() {
             println!("{} No new vhosts found", "[!]".yellow());
             // Keep the raw scan output rather than deleting it on an empty parse.
+            continue;
+        }
+
+        // More hits than a real box has vhosts means the size filter failed
+        // (wildcard vhost, reflected Host header). Writing them all into
+        // /etc/hosts would only do damage.
+        const MAX_PLAUSIBLE_VHOSTS: usize = 30;
+        if fqdns.len() > MAX_PLAUSIBLE_VHOSTS {
+            println!(
+                "{} {} vhost hits in {} — implausible, not touching /etc/hosts",
+                "[!]".yellow(),
+                fqdns.len(),
+                path.display()
+            );
+            report
+                .add_error(
+                    "VHOSTS",
+                    &format!(
+                        "{}: {} hits — filter failed, results ignored",
+                        path.display(),
+                        fqdns.len()
+                    ),
+                )
+                .await;
             continue;
         }
 
@@ -1998,8 +2148,8 @@ async fn print_summary(
         }
     }
 
-    // suggest next steps based on which ports are open
-    let mut next_steps: Vec<String> = Vec::new();
+    // Start with hints recorded by scan modules, then add port-based suggestions.
+    let mut next_steps = report.next_steps().await;
     let all_ports = extract_open_ports(nmap_output, udp_output);
     let http_ports = scans::web::detect_http_ports(nmap_output);
     let local_winrm = parse_port_entries(nmap_output)
@@ -2061,6 +2211,16 @@ async fn print_summary(
         }
     }
 
+    let findings = report.vulnerabilities().await;
+    if !findings.is_empty() {
+        println!("\n  {}", "[ KEY FINDINGS ]".red().bold());
+        report.section("KEY FINDINGS").await;
+        for finding in &findings {
+            println!("  {} {finding}", "!!".red());
+            report.add(&format!("  !! {finding}")).await;
+        }
+    }
+
     if !next_steps.is_empty() {
         println!("\n  {}", "[ NEXT STEPS ]".magenta().bold());
         report.section("NEXT STEPS").await;
@@ -2101,6 +2261,56 @@ fn extract_open_ports(tcp_output: &str, udp_output: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_flags_require_user_and_reject_password_hash_combination() {
+        assert!(Cli::try_parse_from(["pwnbox", "Lame", "10.10.10.3", "--pass", "secret"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "pwnbox",
+                "Lame",
+                "10.10.10.3",
+                "--user",
+                "alice",
+                "--pass",
+                "secret",
+                "--hash",
+                "abcd",
+            ])
+            .is_err()
+        );
+        let cli = Cli::try_parse_from([
+            "pwnbox",
+            "Lame",
+            "10.10.10.3",
+            "--user",
+            "alice",
+            "--hash",
+            "abcd",
+        ])
+        .unwrap();
+        assert_eq!(cli.user.as_deref(), Some("alice"));
+        assert_eq!(cli.hash.as_deref(), Some("abcd"));
+    }
+
+    #[test]
+    fn domain_flag_requires_user() {
+        assert!(
+            Cli::try_parse_from(["pwnbox", "Lame", "10.10.10.3", "--domain", "sequel.htb",])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn clock_skew_hint_requires_kerberos_port() {
+        let with_kerberos = HashSet::from([(88, "tcp".to_string())]);
+        let without_kerberos = HashSet::from([(445, "tcp".to_string())]);
+        assert!(clock_skew_hint("|_clock-skew: 7h", &without_kerberos, "10.10.10.3").is_none());
+        assert_eq!(
+            clock_skew_hint("|_clock-skew: 7h", &with_kerberos, "10.10.10.3").as_deref(),
+            Some("Kerberos needs time synchronization: `sudo ntpdate 10.10.10.3`")
+        );
+    }
 
     const NMAP_TCP_OUTPUT: &str = "\
 Starting Nmap 7.94 ( https://nmap.org )
@@ -2431,7 +2641,32 @@ PORT     STATE         SERVICE
         assert!(json.services["web"][0].contains("/current"));
     }
 
+    #[test]
+    fn axfr_candidates_include_host_and_parent_domain() {
+        let hostnames = vec!["lame.htb".to_string(), "dc01.sequel.htb".to_string()];
+        assert_eq!(
+            axfr_candidates(&hostnames),
+            vec!["lame.htb", "dc01.sequel.htb", "sequel.htb"]
+        );
+    }
+
     // ── TaskRegistry (REVIEW.md finding 3) ────────────────────────
+
+    #[tokio::test]
+    async fn failed_scan_keeps_its_partial_report() {
+        let registry = TaskRegistry::default();
+        let (tr, handle) = registry.spawn_scan(|r| async move {
+            r.add("partial finding").await;
+            Err::<(), _>(anyhow::anyhow!("tool died"))
+        });
+        assert!(handle.await.unwrap().is_err());
+
+        let main = Report::new();
+        main.merge_from(&tr).await;
+        main.merge_from(&tr).await;
+        assert_eq!(main.lines().await, vec!["partial finding"]);
+        assert_eq!(registry.reports().len(), 1);
+    }
 
     #[tokio::test]
     async fn task_registry_abort_all_cancels_background_tasks() {

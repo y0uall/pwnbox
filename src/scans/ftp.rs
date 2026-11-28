@@ -38,6 +38,7 @@ pub async fn check_anonymous(
     if login_ok {
         println!("{} Anonymous FTP login successful!", "[+]".green());
         report.add_service("ftp", "  Anonymous login: YES").await;
+        report.add_vuln("FTP: anonymous login permitted").await;
         if !output.trim().is_empty() {
             println!("{output}");
             report.add_service("ftp", &output).await;
@@ -88,6 +89,7 @@ mod tests {
             ferox_threads: 50,
             wordlists: WordlistsConfig::default(),
             tools,
+            creds: None,
         };
 
         let report = Report::new();

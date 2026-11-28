@@ -37,6 +37,11 @@ pub async fn enumerate(ip: &str, scan_cfg: &ScanConfig, report: &Report) -> Resu
         let text = exports.join("\n");
         println!("{text}");
         report.add_service("nfs", &text).await;
+        for export in &exports {
+            report
+                .add_vuln(&format!("NFS: exported path {export}"))
+                .await;
+        }
     } else {
         println!("{} No NFS exports", "[!]".yellow());
         report.add_service("nfs", "  (no exports)").await;

@@ -229,11 +229,12 @@ if [[ "$DISTRO" == "kali" ]]; then
     info "Installing Kali-specific apt packages..."
     KALI_PACKAGES=(
         whatweb gobuster ffuf
-        crackmapexec
+        crackmapexec netexec
         feroxbuster
         smtp-user-enum
         evil-winrm
-        enum4linux
+        smbmap
+        enum4linux enum4linux-ng
         onesixtyone
         nbtscan
         impacket-scripts
@@ -248,7 +249,7 @@ else
     info "Installing tools (with Ubuntu fallbacks)..."
 
     # Tools that might be in apt on some Ubuntu versions
-    for pkg in whatweb gobuster ffuf redis-tools nbtscan onesixtyone; do
+    for pkg in whatweb gobuster ffuf redis-tools nbtscan onesixtyone smbmap; do
         try_apt "$pkg" || warn "apt: ${pkg} not available (optional)"
     done
 
@@ -442,7 +443,7 @@ info "Verifying tool availability..."
 TOOLS_OK=0
 TOOLS_MISS=0
 for tool in nmap curl ping rustscan feroxbuster whatweb gobuster ffuf \
-            smbclient rpcclient crackmapexec ldapsearch dig mysql psql \
+            smbclient smbmap rpcclient crackmapexec ldapsearch dig mysql psql \
             redis-cli showmount snmpwalk kerbrute smtp-user-enum dnsx subfinder \
             enum4linux-ng impacket-rpcdump evil-winrm onesixtyone nc; do
     # Some tools ship under an alternative name — accept either.

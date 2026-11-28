@@ -1,9 +1,36 @@
 use anyhow::Result;
 use colored::Colorize;
 
-use crate::config::ScanConfig;
+use crate::config::{Creds, ScanConfig};
 use crate::report::Report;
 use crate::runner;
+use crate::scans::{nxc_auth_args, nxc_binary, nxc_report_lines};
+
+async fn authenticated_check(ip: &str, creds: &Creds, scan_cfg: &ScanConfig, report: &Report) {
+    let Some(bin) = nxc_binary(scan_cfg).await else {
+        return;
+    };
+    let mut args = vec!["winrm".to_string(), ip.to_string()];
+    args.extend(nxc_auth_args(creds));
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match runner::run_cmd_timeout(&bin, &arg_refs, 60).await {
+        Ok(output) => {
+            for line in nxc_report_lines(&output, "WINRM") {
+                report.add_service("winrm", &format!("  {line}")).await;
+            }
+            if output.contains("Pwn3d!") {
+                report
+                    .add_vuln(&format!("WinRM: administrative access as {}", creds.user))
+                    .await;
+            }
+        }
+        Err(e) => {
+            report
+                .add_error("WINRM", &format!("authenticated check: {e}"))
+                .await
+        }
+    }
+}
 
 /// Poke WinRM to see if it's alive.
 ///
@@ -60,6 +87,9 @@ pub async fn check(ip: &str, port: u16, scan_cfg: &ScanConfig, report: &Report) 
                 "{} evil-winrm is available — use with found creds",
                 "[*]".cyan()
             );
+        }
+        if let Some(creds) = &scan_cfg.creds {
+            authenticated_check(ip, creds, scan_cfg, report).await;
         }
     } else {
         println!("{} WinRM not responding (HTTP {status})", "[!]".yellow());

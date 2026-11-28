@@ -50,20 +50,23 @@ src/scans/          one module per scan phase/service (19 modules)
 The pipeline in `run_scan` (`src/main.rs`) runs phases 0–5:
 
 0. **Connectivity** — `scans/connectivity.rs`: ping + TTL-based OS guess.
-1. **DNS** — `hosts::add_hosts` seeds `/etc/hosts` with `<box>.htb`, then
-   `scans/dns.rs` (zone transfer, reverse DNS) adds discovered hostnames.
+1. **Hosts setup** — `hosts::add_hosts` seeds `/etc/hosts` with `<box>.htb`.
+   DNS recon itself runs after TCP and only when 53/tcp is open; `scans/dns.rs`
+   tries AXFR for nmap/TLS-derived zones plus reverse DNS against the target.
 2. **TCP** — `scans/tcp.rs`: rustscan for port discovery, then
-   `nmap -Pn -sC -sV` on the found ports (falls back to nmap top-1000, then
-   full `-p-`). Raw output is saved to `raw/nmap-tcp.txt` (all raw tool
-   output — nmap/ferox/vhost files — lives in the output dir's `raw/`
-   subdirectory). A background
-   `nmap --script vuln` task is spawned (`tcp::vuln_scan`). SSL cert CN/SAN
-   hostnames are harvested via an openssl pipeline.
+   `nmap -Pn -sC -sV` on the found ports. A completed rustscan with no ports
+   falls back to top-1000; a missing/failed rustscan falls back to full `-p-`.
+   Raw output is saved to `raw/nmap-tcp.txt` and `raw/nmap-tcp.xml` (all raw tool
+   output lives in the output dir's `raw/` subdirectory). Searchsploit optionally
+   reads the XML into `raw/searchsploit.txt`; its matches stay unverified. A
+   background `nmap --script vuln` task is spawned (`tcp::vuln_scan`). SSL cert
+   CN/SAN hostnames are harvested via an openssl pipeline. AD domains and hosts
+   are also extracted from LDAP, RDP/MSSQL NTLM info and Service Info.
    Vulnerability-script results retain port/script/title context, deduplicate
    CVEs and are labeled unverified in both text and JSON; a scanner verdict is
    not independent confirmation of exploitability.
-3. **UDP** — `scans/udp.rs`: `sudo nmap -sU --top-ports 100 -sV`, spawned in
-   the background, joined after phase 5.
+3. **UDP** — `scans/udp.rs`: `sudo nmap -sU --top-ports 100 -sV`, spawned before
+   TCP because it is independent, then joined after phase 5.
 4. **Web** — `scans/web.rs`: per-HTTP-port probes (curl headers/body, vhost
    compare, whatweb with a 60s timeout) run concurrently in a `JoinSet` (up to
    eight ports at once), overlapping with service enumeration, and are
@@ -84,9 +87,13 @@ The pipeline in `run_scan` (`src/main.rs`) runs phases 0–5:
    nfs, mysql, postgres, redis, winrm, mssql, smtp, ldap, kerberos, snmp.
    Service detection (`detect_service_ports` in main.rs) matches nmap service
    names first, then well-known fallback ports — non-standard ports (e.g. SSH
-   on 2222) are detected and passed through. LDAP is a task too; right after
-   its join, Kerberos is spawned (it needs the discovered domain) and both are
-   collected in parallel with the UDP handle; SNMP runs after the UDP join.
+   on 2222) are detected and passed through. LDAP is collected before Kerberos;
+   Kerberos starts only after SMB/RPC collection so AS-REP roasting receives the
+   shared user pool (`users.txt`), and is joined in parallel with UDP. Explicit
+   `-u/-p/-H/-d` credentials enable authenticated SMB, LDAP, Kerberos, WinRM,
+   MSSQL and BloodHound probes. SNMP runs after UDP, tests sysDescr only while
+   racing communities, then walks selected subtrees into `raw/snmp.txt`.
+   SMTP uses lockstep dialogs and compares known/bogus VRFY replies.
    SMBMap retries a denied null session as guest only when it has no listing,
    sharing one timeout budget and preserving both outputs and directory paths.
    MSSQL distinguishes denied logins from client failures even on exit code 0,
@@ -94,10 +101,12 @@ The pipeline in `run_scan` (`src/main.rs`) runs phases 0–5:
 
 Key architectural patterns — follow them in new code:
 
-- **Isolated per-task reports.** Concurrent tasks write to their own
-  `Report::new()` and the main task merges them after join via
-  `report.merge_from(&tr)`. This keeps section headers and bodies together.
-  Never share one `Report` across parallel tasks.
+- **Isolated per-task reports.** Concurrent tasks write to their own `Report`
+  created by `TaskRegistry::spawn_scan`; the registry retains a clone so partial
+  findings survive errors and interruption. Merge after every join regardless of
+  outcome. `merge_from` drains source text lines so interrupt-path remerges do
+  not duplicate them; JSON fields deduplicate. Never share one mutable report
+  across parallel tasks directly.
 - **Best-effort phases and modules.** A failing phase or service scan must not
   abort the pipeline: print a yellow `[!]` warning and
   `report.add_error(NAME, ...)`, then continue with empty output — this covers
@@ -105,8 +114,10 @@ Key architectural patterns — follow them in new code:
   `finalize_report` in `main` writes the report (+ JSON) before propagating.
 - **`runner.rs` is the only place that spawns processes.** Use
   `run_cmd` / `run_cmd_timeout` / `run_cmd_status` / `run_cmd_status_input` /
-  `run_cmd_bytes` / `run_cmd_tee` / `run_sudo_cmd_timeout`. Captured commands
-  share a 16-command semaphore. Ordinary commands have a process-group guard,
+  `run_cmd_bytes` / `run_cmd_tee` / `run_sudo_cmd_timeout`. Commands with a
+  timeout above 120s share a 12-permit long-runner semaphore; shorter probes use
+  a separate 16-permit pool. `run_cmd_tee` emits a 30s heartbeat while waiting.
+  Ordinary commands have a process-group guard,
   kill_on_drop and a timeout (global default from `--timeout`/config). Sudo
   commands run under an internal worker instance of this binary, which kills
   the privileged process group under its own UID on timeout, signal or parent
@@ -134,7 +145,7 @@ cargo test               # all unit tests (no network or external tools needed)
 cargo clippy --all-targets -- -D warnings   # must stay warning-free
 cargo fmt --check        # CI enforces rustfmt defaults
 shellcheck setup.sh      # if you touched setup.sh
-cargo audit --deny warnings                 # dependency advisories (CI job)
+cargo audit                                 # dependency vulnerabilities (CI job; warnings are non-fatal)
 ```
 
 CI (`.github/workflows/ci.yml`) runs exactly: fmt check, build, test, clippy
@@ -169,7 +180,7 @@ other file needs editing.
   `[*]` info (cyan), `[+]` success (green), `[!]` warning/failure (yellow or
   red), `[-]` hard error. Reports use `report.section("NAME")` +
   `report.add(...)` for text, and `add_port` / `add_service_finding` /
-  `add_vuln` / `add_hostname` / `add_next_step` / `add_error` for the JSON
+  `add_vuln` / `add_hostname` / `add_user` / `add_next_step` / `add_error` for the JSON
   side — keep both in sync when adding findings. Prefer `add_service(name,
   text)` for service result lines; it writes to both formats.
 - Comments are English, explanatory, and focus on *why* (often referencing a
@@ -204,6 +215,12 @@ sudo; preserve these invariants:
 - **Changing box IPs.** Hosts updates remove the requested aliases from old IP
   entries before assigning them to the current target. Keep unrelated aliases
   and comments, and resolve conflicts even if the new mapping already exists.
+  Never move aliases listed on loopback entries to the target.
+- **Credentials.** Passwords and NT hashes stay in `Secret`, whose Debug output
+  is redacted. Register CLI secrets with `runner::set_sensitive_values`. The runner
+  returns raw output unchanged for parsers; redact only at terminal sinks and in
+  report setters (`add`, `add_service_finding`, `add_vuln`, `add_error`), including
+  credentials embedded in an impacket target.
 - **sudo usage.** UDP scan and `/etc/hosts` writes need passwordless sudo;
   both degrade gracefully (warn + continue) when it is absent. `sudo -v` is
   warmed up at scan start via `run_cmd_interactive` (inherited stdio, so the

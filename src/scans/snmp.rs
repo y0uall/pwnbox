@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use anyhow::Result;
 use colored::Colorize;
 use tokio::task::JoinSet;
@@ -7,6 +9,22 @@ use crate::report::Report;
 use crate::runner;
 
 const COMMUNITY_STRINGS: &[&str] = &["public", "private", "community", "manager", "snmpd"];
+
+/// Subtrees worth walking once a community string works. Process arguments are
+/// the classic credential leak on HTB.
+const SNMP_WALKS: &[(&str, &str)] = &[
+    ("system", "1.3.6.1.2.1.1"),
+    ("process names", "1.3.6.1.2.1.25.4.2.1.2"),
+    ("process paths", "1.3.6.1.2.1.25.4.2.1.4"),
+    ("process arguments", "1.3.6.1.2.1.25.4.2.1.5"),
+    ("installed software", "1.3.6.1.2.1.25.6.3.1.2"),
+    ("listening TCP ports", "1.3.6.1.2.1.6.13.1.3"),
+    ("windows users", "1.3.6.1.4.1.77.1.2.25"),
+    ("net-snmp extend", "1.3.6.1.4.1.8072.1.3.2"),
+];
+
+/// Rows per subtree that go into the report; the rest stays in raw/snmp.txt.
+const MAX_REPORT_ROWS: usize = 40;
 
 /// One community-string attempt's outcome from the JoinSet race.
 struct SnmpAttempt {
@@ -60,8 +78,67 @@ fn is_expected_negative(output: &str) -> bool {
         || output.contains("authorization error")
         || output.contains("unknown user name")
 }
+/// Walk the interesting subtrees with a working community. Best-effort: a
+/// failed subtree is recorded and the others still run.
+async fn walk_subtrees(snmpwalk: &str, ip: &str, community: &str, raw_dir: &Path, report: &Report) {
+    let timeout = runner::default_timeout().min(120);
+    let mut raw = String::new();
+
+    for (label, oid) in SNMP_WALKS {
+        let output = match runner::run_cmd_status(
+            snmpwalk,
+            &["-v2c", "-c", community, "-t", "3", "-r", "1", ip, oid],
+            timeout,
+        )
+        .await
+        {
+            Ok((_, output)) => output,
+            Err(e) => {
+                println!("{} SNMP {label} failed: {e}", "[!]".yellow());
+                report.add_error("SNMP", &format!("{label}: {e}")).await;
+                continue;
+            }
+        };
+
+        // "No Such Object/Instance" means there is nothing under this OID.
+        let rows: Vec<&str> = output
+            .lines()
+            .filter(|l| l.contains(" = ") && !l.contains("No Such"))
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+
+        raw.push_str(&format!("=== {label} ({oid}) ===\n{output}\n"));
+        println!("{} SNMP {label}: {} row(s)", "[+]".green(), rows.len());
+        report
+            .add(&format!("  {label} ({} rows):", rows.len()))
+            .await;
+        for row in rows.iter().take(MAX_REPORT_ROWS) {
+            report.add_service("snmp", &format!("    {row}")).await;
+        }
+        if rows.len() > MAX_REPORT_ROWS {
+            report
+                .add(&format!(
+                    "    … {} more in raw/snmp.txt",
+                    rows.len() - MAX_REPORT_ROWS
+                ))
+                .await;
+        }
+    }
+
+    if !raw.is_empty() {
+        let path = raw_dir.join("snmp.txt");
+        if let Err(e) = tokio::fs::write(&path, &raw).await {
+            report
+                .add_error("SNMP", &format!("could not write {}: {e}", path.display()))
+                .await;
+        }
+    }
+}
+
 /// Try common SNMP community strings via snmpwalk.
-pub async fn check(ip: &str, scan_cfg: &ScanConfig, report: &Report) -> Result<()> {
+pub async fn check(ip: &str, scan_cfg: &ScanConfig, raw_dir: &Path, report: &Report) -> Result<()> {
     report.section("SNMP").await;
 
     let snmpwalk = scan_cfg.tool("snmpwalk");
@@ -89,7 +166,19 @@ pub async fn check(ip: &str, scan_cfg: &ScanConfig, report: &Report) -> Result<(
 
             let (success, output) = runner::run_cmd_status(
                 &snmpwalk,
-                &["-v2c", "-c", community, "-t", "3", "-r", "1", &ip],
+                // sysDescr only: this is a yes/no test of the community string.
+                // Walking all of mib-2 takes minutes over a VPN.
+                &[
+                    "-v2c",
+                    "-c",
+                    community,
+                    "-t",
+                    "3",
+                    "-r",
+                    "1",
+                    &ip,
+                    "1.3.6.1.2.1.1.1",
+                ],
                 15,
             )
             .await?;
@@ -145,7 +234,7 @@ pub async fn check(ip: &str, scan_cfg: &ScanConfig, report: &Report) -> Result<(
         report.add_error("SNMP", detail).await;
     }
 
-    if let Some((community, output)) = winner {
+    if let Some((community, _probe)) = winner {
         println!(
             "{} SNMP community '{}' works!",
             "[+]".green().bold(),
@@ -154,10 +243,10 @@ pub async fn check(ip: &str, scan_cfg: &ScanConfig, report: &Report) -> Result<(
         report
             .add_service("snmp", &format!("  Community string: {community}"))
             .await;
-        let lines: Vec<&str> = output.lines().take(50).collect();
-        let text = lines.join("\n");
-        println!("{text}");
-        report.add_service("snmp", &text).await;
+        report
+            .add_vuln(&format!("SNMP: community string '{community}' accepted"))
+            .await;
+        walk_subtrees(&snmpwalk, ip, community, raw_dir, report).await;
     } else {
         if let Some(e) = first_error {
             return Err(e);

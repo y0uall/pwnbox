@@ -693,6 +693,7 @@ pub async fn enumerate(
                                     &wl,
                                     "-fs",
                                     &body_size,
+                                    "-ac",
                                     "-mc",
                                     "all",
                                     "-fc",
@@ -1019,6 +1020,7 @@ if [ "$head" = false ]; then printf '<title>stub-%s</title>\n' "$port"; fi
             ferox_threads: 50,
             wordlists,
             tools,
+            creds: None,
         }
     }
 

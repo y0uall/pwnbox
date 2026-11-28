@@ -63,9 +63,8 @@ mod tests {
     /// served on a non-standard port (2222, not 22) has to be picked up.
     #[tokio::test]
     async fn check_uses_the_detected_port() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:2222")
-            .await
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             use tokio::io::AsyncWriteExt;
@@ -76,7 +75,7 @@ mod tests {
         });
 
         let report = Report::new();
-        check("127.0.0.1", 2222, &report).await.unwrap();
+        check("127.0.0.1", port, &report).await.unwrap();
         server.await.unwrap();
 
         assert!(
@@ -85,7 +84,7 @@ mod tests {
                 .await
                 .iter()
                 .any(|l| l.contains("SSH-2.0-OpenSSH_8.9p1 test-banner")),
-            "banner from port 2222 must reach the report"
+            "banner from the detected port must reach the report"
         );
     }
 }

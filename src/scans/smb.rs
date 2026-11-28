@@ -1,12 +1,19 @@
 use std::path::Path;
+use std::sync::LazyLock;
 
 use anyhow::Result;
 use colored::Colorize;
+use regex::Regex;
 
-use crate::config::ScanConfig;
+use crate::config::{Creds, ScanConfig, Secret};
 use crate::report::Report;
 use crate::runner;
-use crate::scans::strip_ansi;
+use crate::scans::{nxc_auth_args, nxc_binary, nxc_report_lines, strip_ansi};
+
+static RE_RID_USER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\\([^\s\\]+)\s+\(SidTypeUser\)").unwrap());
+static RE_NXC_SHARE_ACCESS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^SMB\s+\S+\s+\d+\s+\S+\s+(.+?)\s+(?:READ|WRITE)\b").unwrap());
 
 /// One SMB sub-probe's outcome: the text block for the report and an optional
 /// error to record. The probes run concurrently; the caller applies the
@@ -149,17 +156,36 @@ fn smbmap_access_denied(output: &str) -> bool {
 /// real SMB payoff on HTB — the loot is almost always a *file inside* a share
 /// (backup scripts, web.config, an .xml with creds), not the share name that
 /// enum4linux/cme already print. The full listing is saved to raw/ for grepping.
-async fn probe_smbmap(ip: &str, bin: &str, raw_dir: &Path) -> Result<Option<SmbOutcome>> {
+async fn probe_smbmap(
+    ip: &str,
+    bin: &str,
+    raw_dir: &Path,
+    creds: Option<&Creds>,
+) -> Result<Option<SmbOutcome>> {
     if !runner::command_exists(bin).await {
         return Ok(None);
     }
+    let attempts = match creds {
+        Some(Creds {
+            user,
+            secret: Secret::Password(password),
+            ..
+        }) => vec![(user.as_str(), password.as_str(), "authenticated")],
+        Some(_) => {
+            println!(
+                "{} smbmap password probe skipped for NT hash",
+                "[*]".dimmed()
+            );
+            return Ok(None);
+        }
+        None => vec![("", "", "null"), ("guest", "", "guest")],
+    };
     let started = std::time::Instant::now();
     let cap = runner::default_timeout().min(120);
     let mut output = String::new();
     let mut lines = Vec::new();
     let mut errors = Vec::new();
-    for user in ["", "guest"] {
-        let label = if user.is_empty() { "null" } else { "guest" };
+    for (user, password, label) in attempts {
         println!("{} smbmap (recursive, {label} session)...", "[*]".cyan());
         // Both attempts share the same budget. Only retry a denied/unauthenticated
         // null session with no listing; a transport failure must not double it.
@@ -171,7 +197,7 @@ async fn probe_smbmap(ip: &str, bin: &str, raw_dir: &Path) -> Result<Option<SmbO
         // Current SMBMap uses lowercase -r; the old -R is rejected by argparse.
         let attempt = match runner::run_cmd_timeout(
             bin,
-            &["-H", ip, "-u", user, "-p", "", "-r", "--depth", "5"],
+            &["-H", ip, "-u", user, "-p", password, "-r", "--depth", "5"],
             remaining,
         )
         .await
@@ -185,7 +211,7 @@ async fn probe_smbmap(ip: &str, bin: &str, raw_dir: &Path) -> Result<Option<SmbO
         };
         lines.extend(smbmap_key_lines(&attempt));
         output.push_str(&format!("=== {label} session ===\n{attempt}\n"));
-        if !user.is_empty() || !lines.is_empty() || !smbmap_access_denied(&attempt) {
+        if label != "null" || !lines.is_empty() || !smbmap_access_denied(&attempt) {
             break;
         }
     }
@@ -214,18 +240,39 @@ async fn probe_smbmap(ip: &str, bin: &str, raw_dir: &Path) -> Result<Option<SmbO
 /// concurrent invocations): null-session shares, then a guest-session share list
 /// (works on boxes where null is blocked), then RID cycling (domain users even
 /// when enumdomusers is restricted). All soft failures; 120s cap per call.
-async fn probe_cme(ip: &str, cme: &str) -> Result<Option<SmbOutcome>> {
-    let (label, bin) = if runner::command_exists(cme).await {
-        ("CrackMapExec", cme.to_string())
-    } else if runner::command_exists("netexec").await {
-        ("NetExec", "netexec".to_string())
-    } else {
+async fn probe_cme(
+    ip: &str,
+    scan_cfg: &ScanConfig,
+    creds: Option<&Creds>,
+) -> Result<Option<SmbOutcome>> {
+    let Some(bin) = nxc_binary(scan_cfg).await else {
         return Ok(None);
+    };
+    let label = if bin.contains("netexec") {
+        "NetExec"
+    } else {
+        "CrackMapExec"
     };
 
     let cap = runner::default_timeout().min(120);
     let mut lines: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
+
+    if let Some(creds) = creds {
+        println!("{} {label} SMB (authenticated)...", "[*]".cyan());
+        let mut args = vec!["smb".to_string(), ip.to_string()];
+        args.extend(nxc_auth_args(creds));
+        args.extend([
+            "--shares".to_string(),
+            "--users".to_string(),
+            "--pass-pol".to_string(),
+        ]);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match runner::run_cmd_timeout(&bin, &arg_refs, cap).await {
+            Ok(out) => lines.extend(nxc_report_lines(&out, "SMB")),
+            Err(e) => errors.push(format!("authenticated enumeration failed: {e}")),
+        }
+    }
 
     println!("{} {label} SMB (null session)...", "[*]".cyan());
     match runner::run_cmd_timeout(&bin, &["smb", ip, "--shares", "-u", "", "-p", ""], cap).await {
@@ -242,16 +289,38 @@ async fn probe_cme(ip: &str, cme: &str) -> Result<Option<SmbOutcome>> {
     }
 
     println!("{} {label} SMB (RID brute)...", "[*]".cyan());
+    let mut rid_found = false;
     match runner::run_cmd_timeout(&bin, &["smb", ip, "-u", "", "-p", "", "--rid-brute"], cap).await
     {
-        // RID cycling is noisy — keep only the actual user accounts, capped
-        Ok(out) => lines.extend(
-            cme_report_lines(&out)
+        // RID cycling is noisy — keep only the actual user accounts, capped.
+        Ok(out) => {
+            let users: Vec<String> = cme_report_lines(&out)
                 .into_iter()
                 .filter(|l| l.contains("SidTypeUser"))
-                .take(80),
-        ),
+                .take(80)
+                .collect();
+            rid_found = !users.is_empty();
+            lines.extend(users);
+        }
         Err(e) => errors.push(format!("rid-brute failed: {e}")),
+    }
+    if !rid_found {
+        println!("{} {label} SMB (guest RID brute)...", "[*]".cyan());
+        match runner::run_cmd_timeout(
+            &bin,
+            &["smb", ip, "-u", "guest", "-p", "", "--rid-brute"],
+            cap,
+        )
+        .await
+        {
+            Ok(out) => lines.extend(
+                cme_report_lines(&out)
+                    .into_iter()
+                    .filter(|l| l.contains("SidTypeUser"))
+                    .take(80),
+            ),
+            Err(e) => errors.push(format!("guest rid-brute failed: {e}")),
+        }
     }
 
     // null + guest often echo the same shares — dedup while keeping order
@@ -277,14 +346,13 @@ pub async fn enumerate(
 
     let enum4linux = scan_cfg.tool("enum4linux-ng");
     let smbclient = scan_cfg.tool("smbclient");
-    let cme = scan_cfg.tool("crackmapexec");
     let smbmap = scan_cfg.tool("smbmap");
 
     let (e4l, smb, cme, mapped) = tokio::join!(
         probe_enum4linux(ip, &enum4linux),
         probe_smbclient(ip, &smbclient),
-        probe_cme(ip, &cme),
-        probe_smbmap(ip, &smbmap, raw_dir),
+        probe_cme(ip, scan_cfg, scan_cfg.creds.as_ref()),
+        probe_smbmap(ip, &smbmap, raw_dir, scan_cfg.creds.as_ref()),
     );
 
     record_outcomes([e4l, smb, cme, mapped], report).await;
@@ -304,7 +372,24 @@ async fn record_outcomes(outcomes: [Result<Option<SmbOutcome>>; 4], report: &Rep
             }
         };
         if !outcome.text.is_empty() {
-            println!("{}", outcome.text);
+            for captures in RE_RID_USER.captures_iter(&outcome.text) {
+                report.add_user(&captures[1]).await;
+            }
+            let mut shares = Vec::new();
+            for captures in RE_NXC_SHARE_ACCESS.captures_iter(&outcome.text) {
+                let share = captures[1].trim();
+                if !share.eq_ignore_ascii_case("IPC$")
+                    && !shares.iter().any(|existing| existing == share)
+                {
+                    shares.push(share.to_string());
+                }
+            }
+            for share in shares {
+                report
+                    .add_vuln(&format!("SMB: readable share access: {share}"))
+                    .await;
+            }
+            println!("{}", runner::redact_text(&outcome.text));
             report.add_service("smb", &outcome.text).await;
         }
         if let Some(detail) = outcome.error {
@@ -334,7 +419,7 @@ else
 fi
 "#).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let result = super::probe_smbmap("192.0.2.1", bin.to_str().unwrap(), &dir)
+        let result = super::probe_smbmap("192.0.2.1", bin.to_str().unwrap(), &dir, None)
             .await
             .unwrap()
             .unwrap();
@@ -390,6 +475,47 @@ SMB         10.0.0.1      445    DC01  [-] checkpoint.htb\\: STATUS_ACCESS_DENIE
     fn strips_ansi_from_tool_output() {
         let lines = cme_report_lines("\x1b[32mSMB  10.0.0.1  445  DC01  [+] IPC$\x1b[0m\n");
         assert_eq!(lines, vec!["SMB  10.0.0.1  445  DC01  [+] IPC$"]);
+    }
+
+    #[tokio::test]
+    async fn only_named_nxc_readable_shares_become_findings() {
+        let report = crate::report::Report::new();
+        super::record_outcomes(
+            [
+                Ok(Some(super::SmbOutcome {
+                    text: "SMB 10.0.0.1 445 DC01 IPC$ READ\nSMB 10.0.0.1 445 DC01 backups READ\nSMB 10.0.0.1 445 DC01 user-note read\nbackups READ ONLY".into(),
+                    error: None,
+                })),
+                Ok(None),
+                Ok(None),
+                Ok(None),
+            ],
+            &report,
+        )
+        .await;
+        assert_eq!(
+            report.vulnerabilities().await,
+            vec!["SMB: readable share access: backups"]
+        );
+    }
+
+    #[tokio::test]
+    async fn rid_lines_reach_the_shared_user_pool() {
+        let report = crate::report::Report::new();
+        super::record_outcomes(
+            [
+                Ok(Some(super::SmbOutcome {
+                    text: "SMB 10.0.0.1 445 DC01 SEQUEL\\alice (SidTypeUser)".into(),
+                    error: None,
+                })),
+                Ok(None),
+                Ok(None),
+                Ok(None),
+            ],
+            &report,
+        )
+        .await;
+        assert_eq!(report.users().await, vec!["alice"]);
     }
 
     #[test]

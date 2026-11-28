@@ -1,9 +1,42 @@
 use anyhow::Result;
 use colored::Colorize;
 
-use crate::config::{ScanConfig, find_wordlist};
+use crate::config::{Creds, ScanConfig, find_wordlist};
 use crate::report::Report;
 use crate::runner;
+use crate::scans::{nxc_auth_args, nxc_binary, nxc_report_lines};
+
+async fn authenticated_check(ip: &str, creds: &Creds, scan_cfg: &ScanConfig, report: &Report) {
+    let Some(bin) = nxc_binary(scan_cfg).await else {
+        report
+            .add_service(
+                "mssql",
+                "  (netexec/crackmapexec not installed for authenticated check)",
+            )
+            .await;
+        return;
+    };
+    let mut args = vec!["mssql".to_string(), ip.to_string()];
+    args.extend(nxc_auth_args(creds));
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match runner::run_cmd_timeout(&bin, &arg_refs, 60).await {
+        Ok(output) => {
+            for line in nxc_report_lines(&output, "MSSQL") {
+                report.add_service("mssql", &format!("  {line}")).await;
+            }
+            if output.contains("Pwn3d!") {
+                report
+                    .add_vuln(&format!("MSSQL: administrative access as {}", creds.user))
+                    .await;
+            }
+        }
+        Err(e) => {
+            report
+                .add_error("MSSQL", &format!("authenticated check: {e}"))
+                .await
+        }
+    }
+}
 
 fn is_expected_login_denial(output: &str) -> bool {
     let output = output.to_ascii_lowercase();
@@ -110,6 +143,11 @@ pub async fn check(ip: &str, port: u16, scan_cfg: &ScanConfig, report: &Report) 
         record_nmap_info(&nmap, report).await;
     }
 
+    if let Some(creds) = &scan_cfg.creds {
+        authenticated_check(ip, creds, scan_cfg, report).await;
+        return Ok(());
+    }
+
     // try common sa passwords. Resolve the impacket client honouring the
     // documented alternative name (mssqlclient.py) — otherwise a host that only
     // has that one silently falls through to the slower nmap brute even though
@@ -181,6 +219,9 @@ pub async fn check(ip: &str, port: u16, scan_cfg: &ScanConfig, report: &Report) 
                 );
                 report
                     .add_service("mssql", &format!("  *** LOGIN: {cred_display} ***"))
+                    .await;
+                report
+                    .add_vuln(&format!("MSSQL: default credentials {cred_display}"))
                     .await;
                 break;
             }

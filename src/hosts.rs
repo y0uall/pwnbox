@@ -47,6 +47,17 @@ fn line_lists_host(line: &str, ip_re: &Regex, host: &str) -> bool {
             .any(|existing| existing.eq_ignore_ascii_case(host))
 }
 
+/// Is `line` a loopback entry (127.0.0.0/8, ::1) that already lists `host`?
+fn loopback_lists_host(line: &str, host: &str) -> bool {
+    let entry = line.split('#').next().unwrap_or(line);
+    let mut fields = entry.split_whitespace();
+    fields
+        .next()
+        .and_then(|addr| addr.parse::<std::net::IpAddr>().ok())
+        .is_some_and(|addr| addr.is_loopback())
+        && fields.any(|alias| alias.eq_ignore_ascii_case(host))
+}
+
 /// Append `new_hosts` to an existing `/etc/hosts` line, keeping any trailing
 /// `# comment` *after* the names. Appending blindly would push the new names
 /// behind the `#`, where they'd be treated as a comment and never resolve —
@@ -83,6 +94,9 @@ fn merge_hosts(
             candidates.push(h);
         }
     }
+    // A target-supplied name (cert CN "localhost.localdomain", ...) must
+    // never pull an alias off the local machine's loopback entries.
+    candidates.retain(|h| !existing.lines().any(|line| loopback_lists_host(line, h)));
     if candidates.is_empty() {
         return Ok(None);
     }
@@ -328,6 +342,28 @@ mod tests {
         assert_eq!(added, vec!["lame.htb".to_string()]);
         assert!(content.contains("10.10.10.3  lame.htb"));
         assert!(content.contains("127.0.0.1 localhost")); // existing content kept
+    }
+
+    #[test]
+    fn merge_never_moves_loopback_aliases() {
+        assert!(
+            merge_hosts(
+                "127.0.0.1 localhost localhost.localdomain\n",
+                "10.10.10.3",
+                &["localhost.localdomain".into()]
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            merge_hosts(
+                "::1 localhost localhost.localdomain\n",
+                "10.10.10.3",
+                &["localhost.localdomain".into()]
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::config::ScanConfig;
 use crate::hosts;
 use crate::report::Report;
 use crate::runner;
-use crate::scans::port_detail_lines;
+use crate::scans::{port_detail_lines, strip_ansi};
 
 // Precompiled once — these run over every nmap TCP result, sometimes repeatedly.
 static RE_RUSTSCAN_PORTS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([0-9,]+)\]").unwrap());
@@ -24,6 +24,12 @@ static RE_REDIRECT_HOST: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"redirect to https?://([a-zA-Z0-9._-]+)").unwrap());
 static RE_SERVICE_HOST: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"Service Info:.*Host:\s*([a-zA-Z0-9._-]+)").unwrap());
+static RE_AD_DOMAIN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\(Domain:\s*([a-zA-Z0-9.-]+?)0?\.?,").unwrap());
+static RE_NTLM_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"DNS_(?:Computer|Domain)_Name:\s*([a-zA-Z0-9._-]+)").unwrap());
+static RE_NTLM_DOMAIN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"DNS_Domain_Name:\s*([a-zA-Z0-9._-]+)").unwrap());
 static RE_CERT_CN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"Subject:.*?CN\s*=\s*([a-zA-Z0-9._-]+)").unwrap());
 static RE_CERT_SAN: LazyLock<Regex> =
@@ -40,6 +46,8 @@ pub async fn scan(
     scan_cfg: &ScanConfig,
 ) -> Result<String> {
     let nmap_path = raw_dir.join("nmap-tcp.txt");
+    let xml_path = raw_dir.join("nmap-tcp.xml");
+    let xml_arg = xml_path.to_string_lossy().to_string();
 
     // check for cached results first
     if resume && nmap_path.exists() {
@@ -58,41 +66,51 @@ pub async fn scan(
                 report.add(line).await;
             }
         }
+        run_searchsploit(&xml_path, raw_dir, scan_cfg, report).await;
         return Ok(cached);
     }
 
-    let nmap_output;
     let nmap = scan_cfg.tool("nmap");
     let rustscan = scan_cfg.tool("rustscan");
     let svc_timeout = runner::default_timeout();
 
-    if runner::command_exists(&rustscan).await {
-        let raw = match runner::run_cmd(&rustscan, &["-a", ip, "--ulimit", "5000", "-g"]).await {
-            Ok(output) => output,
+    // What rustscan tells us about the port range:
+    //   Some(ports) — it ran; `ports` may be empty (nothing answered)
+    //   None        — it is missing or failed, so we know nothing
+    let discovered: Option<String> = if runner::command_exists(&rustscan).await {
+        match runner::run_cmd(&rustscan, &["-a", ip, "--ulimit", "5000", "-g"]).await {
+            // rustscan -g gives "IP -> [port1,port2,...]"
+            Ok(raw) => Some(
+                RE_RUSTSCAN_PORTS
+                    .captures(&raw)
+                    .map(|caps| caps[1].to_string())
+                    .unwrap_or_default(),
+            ),
             Err(e) => {
                 println!(
-                    "{} RustScan failed: {e} — falling back to nmap",
+                    "{} RustScan failed: {e} — falling back to a full nmap scan",
                     "[!]".yellow()
                 );
-                String::new()
+                None
             }
-        };
+        }
+    } else {
+        println!(
+            "{} RustScan not found, using nmap full scan",
+            "[!]".yellow()
+        );
+        None
+    };
 
-        // rustscan -g gives "IP -> [port1,port2,...]"
-        let ports = if let Some(caps) = RE_RUSTSCAN_PORTS.captures(&raw) {
-            caps[1].to_string()
-        } else {
-            String::new()
-        };
-
-        if !ports.is_empty() {
+    let nmap_output = match discovered.as_deref() {
+        Some(ports) if !ports.is_empty() => {
             println!("{} Open ports: {}", "[+]".green(), ports.cyan());
             println!(
                 "{} {}",
                 "[2b/6]".green(),
                 "Nmap service scan on open ports...".yellow()
             );
-            nmap_output = runner::run_cmd_tee(
+            runner::run_cmd_tee(
                 &nmap,
                 &[
                     "-Pn",
@@ -102,37 +120,57 @@ pub async fn scan(
                     "1000",
                     "--version-intensity",
                     "2",
+                    "-oX",
+                    &xml_arg,
                     "-p",
-                    &ports,
+                    ports,
                     ip,
                 ],
                 svc_timeout,
             )
-            .await?;
-        } else {
+            .await?
+        }
+        Some(_) => {
             println!(
                 "{} RustScan found no open ports, falling back to nmap top 1000",
                 "[!]".yellow()
             );
-            nmap_output = runner::run_cmd_tee(
+            runner::run_cmd_tee(
                 &nmap,
-                &["-Pn", "-sC", "-sV", "--min-rate", "1000", ip],
+                &[
+                    "-Pn",
+                    "-sC",
+                    "-sV",
+                    "--min-rate",
+                    "1000",
+                    "-oX",
+                    &xml_arg,
+                    ip,
+                ],
                 svc_timeout,
             )
-            .await?;
+            .await?
         }
-    } else {
-        println!(
-            "{} RustScan not found, using nmap full scan",
-            "[!]".yellow()
-        );
-        nmap_output = runner::run_cmd_tee(
-            &nmap,
-            &["-Pn", "-sC", "-sV", "-p-", "--min-rate", "5000", ip],
-            svc_timeout.max(900), // full port scan needs at least 15 min
-        )
-        .await?;
-    }
+        // An unknown port range must never be narrowed silently to the top 1000.
+        None => {
+            runner::run_cmd_tee(
+                &nmap,
+                &[
+                    "-Pn",
+                    "-sC",
+                    "-sV",
+                    "-p-",
+                    "--min-rate",
+                    "5000",
+                    "-oX",
+                    &xml_arg,
+                    ip,
+                ],
+                svc_timeout.max(900),
+            )
+            .await?
+        }
+    };
 
     // save raw output for later reference
     tokio::fs::write(&nmap_path, &nmap_output).await?;
@@ -152,8 +190,74 @@ pub async fn scan(
             report.add(line).await;
         }
     }
+    run_searchsploit(&xml_path, raw_dir, scan_cfg, report).await;
 
     Ok(nmap_output)
+}
+
+fn searchsploit_result_lines(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .map(strip_ansi)
+        .filter_map(|line| {
+            let line = line.trim();
+            (line.contains('|')
+                && !["Title", "Exploit Title", "Shellcode Title"]
+                    .iter()
+                    .any(|header| line.starts_with(header)))
+            .then(|| line.to_string())
+        })
+        .collect()
+}
+
+async fn run_searchsploit(xml_path: &Path, raw_dir: &Path, scan_cfg: &ScanConfig, report: &Report) {
+    let searchsploit = scan_cfg.tool("searchsploit");
+    if !xml_path.exists() || !runner::command_exists(&searchsploit).await {
+        return;
+    }
+    println!("{} Searchsploit lookup from nmap XML...", "[*]".cyan());
+    let xml = xml_path.to_string_lossy().to_string();
+    let (success, output) =
+        match runner::run_cmd_status(&searchsploit, &["--nmap", &xml], 120).await {
+            Ok(result) => result,
+            Err(e) => {
+                report.add_error("EXPLOIT-DB", &e.to_string()).await;
+                return;
+            }
+        };
+    let output = strip_ansi(&output);
+    if !output.trim().is_empty() {
+        let path = raw_dir.join("searchsploit.txt");
+        if let Err(e) = tokio::fs::write(&path, &output).await {
+            report
+                .add_error(
+                    "EXPLOIT-DB",
+                    &format!("could not write {}: {e}", path.display()),
+                )
+                .await;
+        }
+    }
+    let results = searchsploit_result_lines(&output);
+    if !results.is_empty() {
+        println!(
+            "{} {} Searchsploit result(s) — verify manually",
+            "[+]".green(),
+            results.len()
+        );
+        report.section("EXPLOIT-DB").await;
+        for line in results {
+            report
+                .add_service("exploit-db", &format!("  {line} (unverified)"))
+                .await;
+        }
+    } else if !success && !output.contains("No Results") {
+        report
+            .add_error(
+                "EXPLOIT-DB",
+                &format!("searchsploit failed: {}", output.trim()),
+            )
+            .await;
+    }
 }
 
 /// Run nmap --script vuln on open ports. Caches results for resume.
@@ -345,31 +449,52 @@ fn parse_vulns(output: &str) -> Vec<String> {
     vulns
 }
 
-/// Pull hostnames from nmap output: SSL cert CN/SAN, redirects, service info.
-pub async fn extract_hostnames(nmap_output: &str, ip: &str) -> Result<Vec<String>> {
+fn nmap_identities(nmap_output: &str) -> (Vec<String>, Option<String>) {
     let mut hosts_found: Vec<String> = Vec::new();
+    let domain = RE_AD_DOMAIN
+        .captures_iter(nmap_output)
+        .chain(RE_NTLM_DOMAIN.captures_iter(nmap_output))
+        .map(|captures| captures[1].trim_end_matches('.').to_lowercase())
+        .find(|name| hosts::is_valid_hostname(name));
 
-    for cap in RE_SSL_HOST.captures_iter(nmap_output) {
-        let name = cap[1].to_lowercase();
-        if !hosts_found.contains(&name) {
+    let mut add_host = |raw_name: &str, qualify_with_domain: bool| {
+        let mut name = raw_name.trim_end_matches('.').to_lowercase();
+        if qualify_with_domain
+            && !name.contains('.')
+            && let Some(domain) = &domain
+        {
+            name = format!("{name}.{domain}");
+        }
+        if hosts::is_valid_hostname(&name) && !hosts_found.contains(&name) {
             hosts_found.push(name);
         }
+    };
+    for captures in RE_SSL_HOST
+        .captures_iter(nmap_output)
+        .chain(RE_REDIRECT_HOST.captures_iter(nmap_output))
+    {
+        add_host(&captures[1], false);
     }
-
-    for cap in RE_REDIRECT_HOST.captures_iter(nmap_output) {
-        let name = cap[1].to_lowercase();
-        if !hosts_found.contains(&name) {
-            hosts_found.push(name);
-        }
+    for captures in RE_NTLM_NAME
+        .captures_iter(nmap_output)
+        .chain(RE_SERVICE_HOST.captures_iter(nmap_output))
+    {
+        add_host(&captures[1], true);
     }
-
-    for cap in RE_SERVICE_HOST.captures_iter(nmap_output) {
-        let name = cap[1].to_lowercase();
-        if !hosts_found.contains(&name) {
-            hosts_found.push(name);
-        }
+    if let Some(domain) = &domain
+        && !hosts_found.contains(domain)
+    {
+        hosts_found.push(domain.clone());
     }
+    (hosts_found, domain)
+}
 
+/// Pull hostnames and an optional AD domain from nmap output.
+pub async fn extract_hostnames(
+    nmap_output: &str,
+    ip: &str,
+) -> Result<(Vec<String>, Option<String>)> {
+    let (hosts_found, domain) = nmap_identities(nmap_output);
     if !hosts_found.is_empty() {
         println!("{} Found hostnames in nmap output:", "[+]".green());
         for h in &hosts_found {
@@ -380,7 +505,7 @@ pub async fn extract_hostnames(nmap_output: &str, ip: &str) -> Result<Vec<String
         println!("{} No additional hostnames in nmap output", "[!]".yellow());
     }
 
-    Ok(hosts_found)
+    Ok((hosts_found, domain))
 }
 
 /// Use openssl s_client to grab CN/SAN from SSL certs on HTTPS ports.
@@ -467,6 +592,96 @@ mod tests {
         assert!(hosts.contains(&"dc01.corp.local".to_string()));
         assert!(hosts.contains(&"web.inlanefreight.local".to_string()));
         assert!(hosts.contains(&"host.htb".to_string()));
+    }
+
+    #[test]
+    fn nmap_identities_qualify_only_ad_and_service_names() {
+        let output = "\
+| DNS_Domain_Name: sequel.htb
+commonName=localhost
+|_http-redirect: redirect to http://internal/
+| DNS_Computer_Name: DC01
+Service Info: Host: DC02; OS: Windows
+";
+        let (hosts, domain) = nmap_identities(output);
+        assert_eq!(domain.as_deref(), Some("sequel.htb"));
+        assert!(hosts.contains(&"dc01.sequel.htb".to_string()));
+        assert!(hosts.contains(&"dc02.sequel.htb".to_string()));
+        assert!(!hosts.iter().any(|host| host.starts_with("localhost")));
+        assert!(!hosts.iter().any(|host| host.starts_with("internal")));
+    }
+
+    #[test]
+    fn nmap_identities_extract_ad_domain_and_qualified_service_host() {
+        let output = "\
+389/tcp open ldap
+|_ssl-cert: (Domain: sequel.htb0., Site: Default-First-Site-Name)
+Service Info: Host: DC01; OS: Windows
+3389/tcp open ms-wbt-server
+| rdp-ntlm-info:
+|   DNS_Computer_Name: DC01
+|_  DNS_Domain_Name: sequel.htb
+";
+        let (hosts, domain) = nmap_identities(output);
+        assert_eq!(domain.as_deref(), Some("sequel.htb"));
+        assert!(hosts.contains(&"dc01.sequel.htb".to_string()));
+        assert!(hosts.contains(&"sequel.htb".to_string()));
+    }
+
+    #[test]
+    fn searchsploit_parser_keeps_only_result_rows() {
+        let output = "\
+Exploits: 1
+Exploit Title  |  Path
+\x1b[32mOpenSSH 7.2 - Enumeration\x1b[0m | linux/remote/40136.py
+Shellcode Title | Path
+Shellcodes: No Results
+";
+        assert_eq!(
+            searchsploit_result_lines(output),
+            vec!["OpenSSH 7.2 - Enumeration | linux/remote/40136.py"]
+        );
+        assert!(searchsploit_result_lines("Exploits: No Results").is_empty());
+    }
+
+    #[tokio::test]
+    async fn fresh_scan_places_exploit_db_after_tcp() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("pwnbox_searchsploit_order_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let nmap = dir.join("nmap-stub");
+        std::fs::write(
+            &nmap,
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = -oX ]; then printf '<nmaprun/>\\n' > \"$2\"; fi\n  shift\ndone\nprintf '80/tcp open http nginx\\n'\n",
+        )
+        .unwrap();
+        let searchsploit = dir.join("searchsploit");
+        std::fs::write(
+            &searchsploit,
+            "#!/bin/sh\nprintf 'OpenSSH 7.2 - Enumeration | linux/remote/40136.py\\n'\n",
+        )
+        .unwrap();
+        for bin in [&nmap, &searchsploit] {
+            std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut file_cfg = crate::config::FileConfig::default();
+        file_cfg.tools.nmap = nmap.to_string_lossy().to_string();
+        file_cfg.tools.rustscan = dir.join("missing-rustscan").to_string_lossy().to_string();
+        file_cfg.tools.searchsploit = searchsploit.to_string_lossy().to_string();
+        let scan_cfg = ScanConfig::new(None, &[], None, None, None, &file_cfg);
+        let report = Report::new();
+
+        scan("192.0.2.1", &dir, &report, false, &scan_cfg)
+            .await
+            .unwrap();
+
+        let lines = report.lines().await.join("\n");
+        let tcp = lines.find("━━━ TCP ━━━").unwrap();
+        let exploit = lines.find("━━━ EXPLOIT-DB ━━━").unwrap();
+        assert!(tcp < exploit, "{lines}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -73,7 +73,7 @@ const TOOL_DEFS: &[ToolDef] = &[
     ToolDef {
         name: "crackmapexec",
         alternatives: &["netexec"],
-        modules: &["smb"],
+        modules: &["smb", "ldap", "winrm", "mssql"],
         required: false,
     },
     ToolDef {
@@ -137,6 +137,12 @@ const TOOL_DEFS: &[ToolDef] = &[
         required: false,
     },
     ToolDef {
+        name: "impacket-GetUserSPNs",
+        alternatives: &["GetUserSPNs.py"],
+        modules: &["kerberos"],
+        required: false,
+    },
+    ToolDef {
         name: "impacket-GetNPUsers",
         alternatives: &["GetNPUsers.py"],
         modules: &["kerberos"],
@@ -188,6 +194,12 @@ const TOOL_DEFS: &[ToolDef] = &[
         name: "impacket-rpcdump",
         alternatives: &[],
         modules: &["rpc"],
+        required: false,
+    },
+    ToolDef {
+        name: "searchsploit",
+        alternatives: &[],
+        modules: &["tcp"],
         required: false,
     },
     ToolDef {

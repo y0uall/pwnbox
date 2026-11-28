@@ -15,8 +15,20 @@ use tokio::process::Command;
 // flags (and their config equivalents) actually take effect everywhere.
 static DEFAULT_TIMEOUT: AtomicU64 = AtomicU64::new(300);
 static VERBOSE: AtomicBool = AtomicBool::new(false);
-// Bound external work across all ports and modules, including background jobs.
-static PROCESS_LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+static SENSITIVE_VALUES: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+// Two pools: long-runners (feroxbuster, vuln scan, kerbrute, UDP) hold their
+// permit for minutes and must not starve the quick probes queued behind them.
+static SHORT_LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+static LONG_LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(12);
+const LONG_RUNNER_SECS: u64 = 120;
+
+fn process_pool(timeout_secs: u64) -> &'static tokio::sync::Semaphore {
+    if timeout_secs > LONG_RUNNER_SECS {
+        &LONG_LIMIT
+    } else {
+        &SHORT_LIMIT
+    }
+}
 
 /// Set the default per-command timeout (seconds) used by `run_cmd`.
 pub fn set_default_timeout(secs: u64) {
@@ -36,6 +48,28 @@ pub fn set_verbose(on: bool) {
 /// Whether verbose mode is on.
 pub fn is_verbose() -> bool {
     VERBOSE.load(Ordering::Relaxed)
+}
+
+/// Register secrets that must not appear in verbose command lines.
+pub fn set_sensitive_values(values: &[String]) {
+    *SENSITIVE_VALUES.lock().unwrap() = values
+        .iter()
+        .filter(|value| !value.is_empty())
+        .cloned()
+        .collect();
+}
+
+pub(crate) fn redact_text(text: &str) -> String {
+    let secrets = SENSITIVE_VALUES.lock().unwrap();
+    let mut redacted = text.to_string();
+    for secret in secrets.iter() {
+        redacted = redacted.replace(secret, "***redacted***");
+    }
+    redacted
+}
+
+fn redact_arguments(args: &[&str]) -> Vec<String> {
+    args.iter().map(|arg| redact_text(arg)).collect()
 }
 
 /// Memoized results of tool lookups. PATH doesn't change during a run, so we
@@ -112,7 +146,7 @@ pub async fn run_cmd_interactive(cmd: &str, args: &[&str]) -> Result<bool> {
             "{} $ {} {}",
             "[v]".dimmed(),
             cmd.dimmed(),
-            args.join(" ").dimmed()
+            redact_arguments(args).join(" ").dimmed()
         );
     }
 
@@ -177,13 +211,13 @@ async fn capture_output_input(
     input: Option<&[u8]>,
     timeout_secs: u64,
 ) -> Result<Output> {
-    let _permit = PROCESS_LIMIT.acquire().await?;
+    let _permit = process_pool(timeout_secs).acquire().await?;
     if is_verbose() {
         eprintln!(
             "{} $ {} {}",
             "[v]".dimmed(),
             cmd.dimmed(),
-            args.join(" ").dimmed()
+            redact_arguments(args).join(" ").dimmed()
         );
     }
 
@@ -269,7 +303,7 @@ pub async fn run_cmd_status_input(
     let output = capture_output_input(cmd, args, &[], Some(input), timeout_secs).await?;
     let result = combined_output(&output);
     if is_verbose() && !result.trim().is_empty() {
-        println!("{}", result.trim_end().dimmed());
+        println!("{}", redact_text(&result).trim_end().dimmed());
     }
     Ok((output.status.success(), result))
 }
@@ -285,7 +319,7 @@ pub async fn run_cmd_status_env(
     let result = combined_output(&output);
 
     if is_verbose() && !result.trim().is_empty() {
-        println!("{}", result.trim_end().dimmed());
+        println!("{}", redact_text(&result).trim_end().dimmed());
     }
 
     Ok((output.status.success(), result))
@@ -309,7 +343,9 @@ pub async fn run_cmd_bytes(cmd: &str, args: &[&str], timeout_secs: u64) -> Resul
     if is_verbose() && !output.stdout.is_empty() {
         println!(
             "{}",
-            String::from_utf8_lossy(&output.stdout).trim_end().dimmed()
+            redact_text(&String::from_utf8_lossy(&output.stdout))
+                .trim_end()
+                .dimmed()
         );
     }
     Ok(output.stdout)
@@ -340,7 +376,22 @@ fn colorize_port_line(line: &str) -> String {
 
 /// Like run_cmd_timeout but also prints output to the terminal (tee-style).
 pub async fn run_cmd_tee(cmd: &str, args: &[&str], timeout_secs: u64) -> Result<String> {
-    let output = capture_output(cmd, args, &[], timeout_secs).await?;
+    // nmap prints its port table only when the host is done; show a heartbeat
+    // so a 15-minute -p- scan doesn't look hung.
+    let started = std::time::Instant::now();
+    let work = capture_output(cmd, args, &[], timeout_secs);
+    tokio::pin!(work);
+    let mut tick = tokio::time::interval(Duration::from_secs(30));
+    tick.tick().await; // the first tick fires immediately
+    let output = loop {
+        tokio::select! {
+            result = &mut work => break result?,
+            _ = tick.tick() => println!(
+                "  {}",
+                format!("… {cmd} still running ({}s)", started.elapsed().as_secs()).dimmed()
+            ),
+        }
+    };
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -349,7 +400,7 @@ pub async fn run_cmd_tee(cmd: &str, args: &[&str], timeout_secs: u64) -> Result<
     // service fingerprint blocks
     if !stdout.is_empty() {
         if is_verbose() {
-            print!("{stdout}");
+            print!("{}", redact_text(&stdout));
         } else {
             let mut skip = false;
             for line in stdout.lines() {
@@ -369,13 +420,13 @@ pub async fn run_cmd_tee(cmd: &str, args: &[&str], timeout_secs: u64) -> Result<
                     skip = false;
                 }
                 if !skip {
-                    println!("{}", colorize_port_line(line));
+                    println!("{}", colorize_port_line(&redact_text(line)));
                 }
             }
         }
     }
     if !stderr.is_empty() {
-        eprint!("{stderr}");
+        eprint!("{}", redact_text(&stderr));
     }
 
     let mut combined = stdout;
@@ -473,7 +524,7 @@ pub(crate) async fn sudo_worker(args: &[String]) -> Result<i32> {
 /// A second instance of this binary owns the command and its timeout as root.
 /// Cancellation closes stdin instead of SIGKILLing sudo before it can clean up.
 pub async fn run_sudo_cmd_timeout(cmd: &str, args: &[&str], timeout_secs: u64) -> Result<String> {
-    let _permit = PROCESS_LIMIT.acquire().await?;
+    let _permit = process_pool(timeout_secs).acquire().await?;
     // -n (never prompt): has_sudo() — itself `sudo -n` — gates every caller, but
     // the cached sudo timestamp can lapse mid-scan (e.g. the UDP scan after a
     // long `-p-` TCP scan). Without -n, sudo would then prompt for a password on
@@ -505,7 +556,7 @@ pub async fn run_sudo_cmd_timeout(cmd: &str, args: &[&str], timeout_secs: u64) -
     let output = result.context("sudo worker did not finish within its deadline")??;
     let result = combined_output(&output);
     if is_verbose() && !result.trim().is_empty() {
-        println!("{}", result.trim_end().dimmed());
+        println!("{}", redact_text(&result).trim_end().dimmed());
     }
     if !output.status.success() {
         return Err(command_failed("sudo", &result));
@@ -569,7 +620,7 @@ pub async fn tcp_probe(ip: &str, port: u16, payload: &[u8], timeout_secs: u64) -
 
     let result = String::from_utf8_lossy(&buf).to_string();
     if is_verbose() && !result.trim().is_empty() {
-        println!("{}", result.trim_end().dimmed());
+        println!("{}", redact_text(&result).trim_end().dimmed());
     }
     Ok(result)
 }
@@ -581,6 +632,40 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn raw_output_is_preserved_and_report_sinks_redact_secrets() {
+        set_sensitive_values(&["s3cret".to_string(), "ab".repeat(16)]);
+        let redacted = redact_arguments(&["DOMAIN/user:s3cret", "-H", &"ab".repeat(16)]);
+        assert_eq!(redacted[0], "DOMAIN/user:***redacted***");
+        assert_eq!(redacted[2], "***redacted***");
+        let output = Output {
+            status: std::os::unix::process::ExitStatusExt::from_raw(0),
+            stdout: b"WINRM domain\\user:s3cret Pwn3d!".to_vec(),
+            stderr: b"hash: abababababababababababababababab".to_vec(),
+        };
+        let captured = combined_output(&output);
+        assert_eq!(
+            captured,
+            "WINRM domain\\user:s3cret Pwn3d!\nhash: abababababababababababababababab"
+        );
+
+        let report = crate::report::Report::new();
+        report.add("SEQUEL\\s3cret (SidTypeUser)").await;
+        report.add_service_finding("smb", "user:s3cret").await;
+        report.add_vuln("password s3cret").await;
+        report.add_error("SMB", "failed for s3cret").await;
+        assert_eq!(
+            report.lines().await,
+            vec!["SEQUEL\\***redacted*** (SidTypeUser)"]
+        );
+        let json = report.json_mut().await;
+        assert_eq!(json.services["smb"], vec!["user:***redacted***"]);
+        assert_eq!(json.vulnerabilities, vec!["password ***redacted***"]);
+        assert_eq!(json.errors, vec!["SMB: failed for ***redacted***"]);
+        drop(json);
+        set_sensitive_values(&[]);
+    }
 
     #[tokio::test]
     async fn supervisor_cleans_up_when_parent_disconnects() {
